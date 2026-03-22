@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+logs/
+src/data_cache/OpenAPIScripMaster.json
+paper_state_*.json
+paper_trades_log_*.csv

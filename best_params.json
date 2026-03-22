@@ -1,0 +1,11 @@
+{
+    "lr_C": 0.05783640636805512,
+    "rf_n_estimators": 100,
+    "rf_max_depth": 9,
+    "gbm_learning_rate": 0.04290430222920686,
+    "gbm_max_iter": 100,
+    "gbm_max_depth": 13,
+    "cgbm_learning_rate": 0.05967814634277409,
+    "cgbm_max_iter": 150,
+    "cgbm_max_depth": 13
+}

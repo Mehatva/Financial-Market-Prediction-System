@@ -1,0 +1,11 @@
+pandas
+scikit-learn
+yfinance
+numpy
+torch
+optuna
+vaderSentiment
+beautifulsoup4
+requests
+matplotlib
+Pillow
