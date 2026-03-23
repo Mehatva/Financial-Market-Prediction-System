@@ -37,21 +37,21 @@ jobs:
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
           PYTHONPATH: .
         run: |
-          # Replace RELIANCE with any ticker you want to test
-          python src/live_trader.py --ticker RELIANCE --paper --cron
+          # Scanning the agreed Top 5 Nifty Stocks for Day 2
+          python src/live_trader.py --tickers "RELIANCE,HDFCBANK,TCS,ICICIBANK,INFOSYS" --paper --cron
           
       - name: Commit and Push State & Logs
         run: |
           git config --global user.name "MarketBot-Action"
           git config --global user.email "bot@github.action"
-          # Stage the state and log files
-          git add paper_state_*.json || true
-          git add paper_trades_log_*.csv || true
+          # Stage the new portfolio-wide files
+          git add paper_portfolio_state.json || true
+          git add paper_portfolio_trades.csv || true
           
           # Only commit/push if there are actually changes to save
           if ! git diff --staged --quiet; then
-            git commit -m "Update paper trading state 🤖 [skip ci]"
+            git commit -m "Update paper trading portfolio 🤖 [skip ci]"
             git push origin main
           else
-            echo "No trade actions or state changes to commit."
+            echo "No portfolio changes to commit."
           fi

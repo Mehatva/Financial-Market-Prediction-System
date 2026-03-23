@@ -73,13 +73,20 @@ def seconds_until_next_open() -> int:
     return max(int(diff), 60)
 
 class LiveTrader:
-    def __init__(self, ticker: str, paper_mode: bool = False):
-        self.ticker_input = ticker.upper()
-        self.angel_symbol = f"{self.ticker_input}-EQ" if not self.ticker_input.endswith("-EQ") else self.ticker_input
-        self.angel_token = get_token_info(self.ticker_input)
-
-        if not self.angel_token:
-            console.print(f"[bold red]CRITICAL: Could not resolve Angel One token for {self.ticker_input}[/bold red]")
+    def __init__(self, tickers: list, paper_mode: bool = False):
+        self.tickers = [t.upper() for t in tickers]
+        self.angel_info = {}
+        
+        for t in self.tickers:
+            asym = f"{t}-EQ" if not t.endswith("-EQ") else t
+            atoken = get_token_info(t)
+            if atoken:
+                self.angel_info[t] = {"symbol": asym, "token": atoken}
+            else:
+                logger.warning(f"Could not resolve Angel One token for {t}. Skipping.")
+        
+        if not self.angel_info:
+            console.print("[bold red]CRITICAL: Could not resolve tokens for ANY of the provided tickers.[/bold red]")
             sys.exit(1)
             
         self.client = get_smartapi_client()
@@ -100,17 +107,15 @@ class LiveTrader:
                 logger.warning(f"Could not load cached models: {e}. Will retrain.")
         
         self.paper_mode = paper_mode
-        self.in_position = False
-        self.entry_price = 0.0
-        self.position_qty = 0
+        # Portfolio-wide state
+        self.virtual_cash = 100000.0
+        self.positions = {}  # {ticker: {"qty": q, "entry_price": p, "symbol": s, "token": t}}
         
-        # Virtual Portfolio State & Logging for Paper Trading
-        self.virtual_cash = 100000.0  # Default ₹1 Lakh
-        self.state_file = f"paper_state_{self.angel_symbol}.json"
-        self.log_file = f"paper_trades_log_{self.angel_symbol}.csv"
+        self.state_file = "paper_portfolio_state.json"
+        self.log_file = "paper_portfolio_trades.csv"
         
-        mode_str = "[bold magenta]PAPER TRADING SIMULATOR[/bold magenta]" if paper_mode else "[bold red]REAL LIVE TRADING[/bold red]"
-        console.print(f"\n[bold green]=== Live Trader Initialized for {self.angel_symbol} [{self.angel_token}] | Mode: {mode_str} ===[/bold green]")
+        mode_str = "[bold magenta]PORTFOLIO SCANNER (PAPER)[/bold magenta]" if paper_mode else "[bold red]PORTFOLIO RUNNER (LIVE)[/bold red]"
+        console.print(f"\n[bold green]=== Live Trader Initialized for {', '.join(self.angel_info.keys())} | Mode: {mode_str} ===[/bold green]")
         
         if self.paper_mode:
             self._load_paper_state()
@@ -121,10 +126,8 @@ class LiveTrader:
                 with open(self.state_file, "r") as f:
                     state = json.load(f)
                     self.virtual_cash = float(state.get("virtual_cash", 100000.0))
-                    self.in_position = state.get("in_position", False)
-                    self.entry_price = float(state.get("entry_price", 0.0))
-                    self.position_qty = int(state.get("position_qty", 0))
-                console.print("[green]✔ Resumed previous Paper Trading State![/green]")
+                    self.positions = state.get("positions", {})
+                console.print("[green]✔ Resumed previous Paper Portfolio State![/green]")
             except Exception as e:
                 logger.error(f"Failed to load paper state: {e}")
                 
@@ -132,9 +135,7 @@ class LiveTrader:
         try:
             state = {
                 "virtual_cash": self.virtual_cash,
-                "in_position": self.in_position,
-                "entry_price": self.entry_price,
-                "position_qty": self.position_qty,
+                "positions": self.positions,
                 "last_checked": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
             }
             with open(self.state_file, "w") as f:
@@ -142,7 +143,7 @@ class LiveTrader:
         except Exception as e:
             logger.error(f"Failed to save paper state: {e}")
             
-    def _log_paper_trade(self, action, price, qty, reason="SIGNAL", confidence=0.0, pnl=0.0):
+    def _log_paper_trade(self, ticker, action, price, qty, reason="SIGNAL", confidence=0.0, pnl=0.0):
         try:
             file_exists = os.path.exists(self.log_file)
             with open(self.log_file, "a", newline="") as f:
@@ -151,15 +152,16 @@ class LiveTrader:
                     writer.writerow(["Timestamp", "Ticker", "Action", "Price", "Quantity", "Reason", "Confidence", "Realized_PnL"])
                 
                 timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                writer.writerow([timestamp, self.angel_symbol, action, f"{price:.2f}", qty, reason, f"{confidence:.2f}", f"{pnl:.2f}"])
+                writer.writerow([timestamp, ticker, action, f"{price:.2f}", qty, reason, f"{confidence:.2f}", f"{pnl:.2f}"])
         except Exception as e:
             logger.error(f"Failed to log paper trade: {e}")
 
     def get_account_info(self):
         if self.paper_mode:
             current_portfolio_value = self.virtual_cash
-            if self.in_position:
-                current_portfolio_value += self.position_qty * self.get_live_price()
+            for t, pos in self.positions.items():
+                ltp = self.get_live_price(t)
+                current_portfolio_value += pos["qty"] * ltp
             return {
                 "cash": self.virtual_cash,
                 "buying_power": self.virtual_cash,
@@ -170,6 +172,7 @@ class LiveTrader:
             rms = self.client.rmsLimit()
             data = rms.get('data', {})
             cash = float(data.get('net_margin', 0) or 0)
+            # In live mode, simple portfolio value = cash + holdings (simplified)
             return {
                 "cash": cash,
                 "portfolio_value": cash,
@@ -179,14 +182,16 @@ class LiveTrader:
             logger.error(f"Failed to fetch account info: {e}")
             return {"cash": 0, "buying_power": 0, "portfolio_value": 0}
     
-    def get_current_position(self):
+    def get_current_position(self, ticker: str):
         if self.paper_mode:
-            if self.in_position and self.position_qty > 0:
-                ltp = self.get_live_price()
-                pnl_pct = (ltp - self.entry_price) / self.entry_price if self.entry_price > 0 else 0
+            pos = self.positions.get(ticker)
+            if pos:
+                ltp = self.get_live_price(ticker)
+                entry_price = pos["entry_price"]
+                pnl_pct = (ltp - entry_price) / entry_price if entry_price > 0 else 0
                 return {
-                    "qty": self.position_qty,
-                    "avg_entry_price": self.entry_price,
+                    "qty": pos["qty"],
+                    "avg_entry_price": entry_price,
                     "current_price": ltp,
                     "unrealized_plpc": pnl_pct
                 }
@@ -196,70 +201,81 @@ class LiveTrader:
             res = self.client.position()
             if res and res.get('status') and res.get('data'):
                 positions = res['data']
+                atoken = self.angel_info[ticker]["token"]
                 for p in positions:
-                    if p['symboltoken'] == str(self.angel_token) and int(p['netqty']) > 0:
-                        self.in_position = True
-                        self.position_qty = int(p['netqty'])
-                        self.entry_price = float(p['netprice'])
+                    if p['symboltoken'] == str(atoken) and int(p['netqty']) > 0:
                         ltp = float(p.get('ltp', 0))
-                        pnl_pct = (ltp - self.entry_price) / self.entry_price if self.entry_price > 0 else 0
+                        entry_price = float(p['netprice'])
+                        pnl_pct = (ltp - entry_price) / entry_price if entry_price > 0 else 0
                         return {
-                            "qty": self.position_qty,
-                            "avg_entry_price": self.entry_price,
+                            "qty": int(p['netqty']),
+                            "avg_entry_price": entry_price,
                             "current_price": ltp,
                             "unrealized_plpc": pnl_pct
                         }
-            self.in_position = False
-            self.position_qty = 0
             return None
         except Exception as e:
-            logger.error(f"Failed to fetch position: {e}")
-            self.in_position = False
+            logger.error(f"Failed to fetch position for {ticker}: {e}")
             return None
 
-    def get_live_price(self):
+    def get_live_price(self, ticker: str):
         try:
-            res = self.client.ltpData("NSE", self.angel_symbol, self.angel_token)
+            info = self.angel_info.get(ticker)
+            if not info: return 0.0
+            res = self.client.ltpData("NSE", info["symbol"], info["token"])
             if res and res.get('status'):
                 return float(res['data']['ltp'])
             return 0.0
         except Exception as e:
-            logger.error(f"Failed to fetch LTP: {e}")
+            logger.error(f"Failed to fetch LTP for {ticker}: {e}")
             return 0.0
 
-    def place_buy_order(self, current_price: float, confidence: float = 0.0):
+    def place_buy_order(self, ticker: str, current_price: float, confidence: float = 0.0):
         try:
+            info = self.angel_info.get(ticker)
+            if not info: return None
+
             if current_price <= 0:
-                current_price = self.get_live_price()
+                current_price = self.get_live_price(ticker)
                 if current_price <= 0:
-                    console.print("[red]Cannot buy: Could not determine current price.[/red]")
+                    console.print(f"[red]Cannot buy {ticker}: Could not determine current price.[/red]")
                     return None
                     
             account = self.get_account_info()
             available_cash = account["buying_power"]
             
-            dollar_amount = available_cash * POSITION_PCT
+            # Dynamic Sizing Logic:
+            # Allocate more if confidence is higher.
+            # Example: 0.8 conf -> 40% of cash, 0.6 conf -> 10% of cash.
+            # Formula: (confidence - 0.5) * 2 * Max_Allocation
+            max_alloc = 0.5 # Max 50% of available cash per trade
+            allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
+            
+            dollar_amount = available_cash * allocation_pct
             qty = int(dollar_amount // current_price)
             
             if qty < 1:
-                console.print(f"[yellow]Insufficient buying power (Cash: ₹{available_cash:,.2f}) for 1 share at ₹{current_price:,.2f}.[/yellow]")
+                console.print(f"[yellow]Insufficient buying power for {ticker} (Allocation: ₹{dollar_amount:,.2f}) at ₹{current_price:,.2f}.[/yellow]")
                 return None
             
             if self.paper_mode:
                 cost = qty * current_price
                 self.virtual_cash -= cost
-                self.in_position = True
-                self.entry_price = current_price
-                self.position_qty = qty
+                self.positions[ticker] = {
+                    "qty": qty,
+                    "entry_price": current_price,
+                    "symbol": info["symbol"],
+                    "token": info["token"]
+                }
                 self._save_paper_state()
-                self._log_paper_trade("BUY", current_price, qty, reason="SIGNAL", confidence=confidence, pnl=0.0)
-                console.print(f"[bold magenta]✔ PAPER BUY ORDER PLACED: {qty} shares of {self.angel_symbol} @ ~₹{current_price:,.2f}[/bold magenta]")
-                return "PAPER_BUY_ID"
+                self._log_paper_trade(ticker, "BUY", current_price, qty, reason="SIGNAL", confidence=confidence, pnl=0.0)
+                console.print(f"[bold magenta]✔ PAPER BUY: {qty} {ticker} @ ~₹{current_price:,.2f} [Conf: {confidence*100:.1f}%][/bold magenta]")
+                return f"PAPER_BUY_{ticker}"
 
             orderparams = {
                 "variety": "NORMAL",
-                "tradingsymbol": self.angel_symbol,
-                "symboltoken": str(self.angel_token),
+                "tradingsymbol": info["symbol"],
+                "symboltoken": str(info["token"]),
                 "transactiontype": "BUY",
                 "exchange": "NSE",
                 "ordertype": "MARKET",
@@ -272,40 +288,43 @@ class LiveTrader:
             }
             
             order_id = self.client.placeOrder(orderparams)
-            console.print(f"[bold green]✔ BUY ORDER PLACED: {qty} shares of {self.angel_symbol} @ ~₹{current_price:,.2f} [Order ID: {order_id}][/bold green]")
-            self.in_position = True
-            self.entry_price = current_price
-            self.position_qty = qty
+            console.print(f"[bold green]✔ BUY ORDER: {qty} {ticker} @ ~₹{current_price:,.2f} [ID: {order_id}][/bold green]")
             return order_id
             
         except Exception as e:
-            console.print(f"[red]Failed to place buy order: {e}[/red]")
+            console.print(f"[red]Failed to place buy order for {ticker}: {e}[/red]")
             return None
         
-    def place_sell_order(self, reason: str = "SIGNAL", confidence: float = 0.0):
+    def place_sell_order(self, ticker: str, reason: str = "SIGNAL", confidence: float = 0.0):
         try:
-            if not self.in_position or self.position_qty <= 0:
+            info = self.angel_info.get(ticker)
+            if not info: return False
+
+            pos = self.get_current_position(ticker)
+            if not pos or pos["qty"] <= 0:
                 return False
                 
+            qty = pos["qty"]
+            entry_price = pos["avg_entry_price"]
+
             if self.paper_mode:
-                current_price = self.get_live_price()
-                proceeds = self.position_qty * current_price
-                realized_pnl = proceeds - (self.position_qty * self.entry_price)
+                current_price = self.get_live_price(ticker)
+                proceeds = qty * current_price
+                realized_pnl = proceeds - (qty * entry_price)
                 
                 self.virtual_cash += proceeds
-                self._log_paper_trade("SELL", current_price, self.position_qty, reason=reason, confidence=confidence, pnl=realized_pnl)
+                self._log_paper_trade(ticker, "SELL", current_price, qty, reason=reason, confidence=confidence, pnl=realized_pnl)
                 
-                console.print(f"[bold magenta]✔ PAPER SELL ORDER PLACED ({reason}): Sold {self.position_qty} {self.angel_symbol} @ ~₹{current_price:,.2f}[/bold magenta]")
-                self.in_position = False
-                self.position_qty = 0
-                self.entry_price = 0.0
+                console.print(f"[bold magenta]✔ PAPER SELL ({reason}): {qty} {ticker} @ ~₹{current_price:,.2f} [PnL: {realized_pnl:+.2f}][/bold magenta]")
+                if ticker in self.positions:
+                    del self.positions[ticker]
                 self._save_paper_state()
                 return True
 
             orderparams = {
                 "variety": "NORMAL",
-                "tradingsymbol": self.angel_symbol,
-                "symboltoken": str(self.angel_token),
+                "tradingsymbol": info["symbol"],
+                "symboltoken": str(info["token"]),
                 "transactiontype": "SELL",
                 "exchange": "NSE",
                 "ordertype": "MARKET",
@@ -314,25 +333,22 @@ class LiveTrader:
                 "price": "0",
                 "squareoff": "0",
                 "stoploss": "0",
-                "quantity": str(self.position_qty)
+                "quantity": str(qty)
             }
             order_id = self.client.placeOrder(orderparams)
-            console.print(f"[bold red]✔ SELL ORDER PLACED ({reason}): Sold {self.position_qty} {self.angel_symbol} [Order ID: {order_id}][/bold red]")
-            self.in_position = False
-            self.position_qty = 0
-            self.entry_price = 0.0
+            console.print(f"[bold red]✔ SELL ORDER ({reason}): {qty} {ticker} [ID: {order_id}][/bold red]")
             return True
         except Exception as e:
-            console.print(f"[red]Failed to place sell order: {e}[/red]")
+            console.print(f"[red]Failed to place sell order for {ticker}: {e}[/red]")
             return False
         
-    def get_signal(self) -> dict:
+    def get_signal(self, ticker: str) -> dict:
         try:
-            df_raw = fetch_stock_data(self.ticker_input, period="60d", interval="1h")
+            df_raw = fetch_stock_data(ticker, period="60d", interval="1h")
             if df_raw.empty:
                 return {}
             
-            sentiment = fetch_news_sentiment(self.ticker_input)
+            sentiment = fetch_news_sentiment(ticker)
             df_features = add_features(df_raw, current_sentiment=sentiment, timeframe="hourly")
             
             if df_features.empty:
@@ -341,125 +357,146 @@ class LiveTrader:
             if not self._models_loaded:
                 train_data = df_features.iloc[:-1].copy()
                 if len(train_data) > 50:
-                    console.print("[yellow]Training models for the first time...[/yellow]")
+                    console.print(f"[yellow]Training models for {ticker} (First run)...[/yellow]")
                     self.predictor.train_models(train_data)
                     self.predictor.save_models(self.models_dir)
                     self._models_loaded = True
-                    console.print("[green]✔ Models trained and cached successfully![/green]")
+                    console.print(f"[green]✔ Models trained successfully for {ticker}![/green]")
                 
             last_row = df_features.tail(1).copy()
             res = self.predictor.infer_live(last_row)
             return res
             
         except Exception as e:
-            logger.error(f"Signal generation error: {e}")
+            logger.error(f"Signal generation error for {ticker}: {e}")
             return {}
     
-    def _print_status(self, signal: dict, account: dict, position):
-        mode_prefix = "[PAPER] " if self.paper_mode else ""
-        table = Table(title=f"[bold]{mode_prefix}{self.angel_symbol} Live Trader Status[/bold] | {datetime.now().strftime('%H:%M:%S')}")
-        table.add_column("Metric", style="cyan")
-        table.add_column("Value", style="white")
+    def _print_status(self, all_signals: dict, account: dict):
+        mode_prefix = "[PORTFOLIO] " if self.paper_mode else ""
+        table = Table(title=f"[bold]{mode_prefix}Live Portfolio Status[/bold] | {datetime.now(ET_TZ).strftime('%H:%M:%S')}")
+        table.add_column("Ticker", style="cyan")
+        table.add_column("Position", style="white")
+        table.add_column("Price", style="white")
+        table.add_column("Signal", style="white")
+        table.add_column("Conf", style="white")
+        table.add_column("PnL%", style="white")
         
-        table.add_row("Cash Available", f"₹{account.get('buying_power', 0):,.2f}")
-        table.add_row("Portfolio Value", f"₹{account.get('portfolio_value', 0):,.2f}")
-        
-        if self.in_position:
-            table.add_row("Status", "[bold green]IN POSITION ✔[/bold green]")
-            table.add_row("Entry Price", f"₹{self.entry_price:,.2f}")
-            table.add_row("Qty Held", f"{self.position_qty} shares")
-            if position and "unrealized_plpc" in position:
-                pnl = position["unrealized_plpc"] * 100
-                color = "green" if pnl >= 0 else "red"
-                table.add_row("Unrealized PnL", f"[{color}]{pnl:+.2f}%[/{color}]")
-        else:
-            table.add_row("Status", "[bold yellow]WAITING FOR SIGNAL...[/bold yellow]")
+        for ticker in self.tickers:
+            pos = self.get_current_position(ticker)
+            ltp = self.get_live_price(ticker)
+            signal = all_signals.get(ticker, {})
+            ensemble = signal.get("Ensemble Voter", {})
+            vote = ensemble.get("prediction", "N/A")
+            conf = ensemble.get("confidence", 0)
             
-        ensemble = signal.get("Ensemble Voter", {})
-        vote = ensemble.get("prediction", "N/A")
-        conf = ensemble.get("confidence", 0)
-        vote_str = "[bold green]BULLISH 🔼[/bold green]" if vote == 1 else "[bold red]BEARISH 🔽[/bold red]" if vote == 0 else "N/A"
-        table.add_row("Ensemble Signal", vote_str)
-        table.add_row("Confidence", f"{conf*100:.1f}%")
-        
+            # Position Cell
+            pos_str = "[dim]-[/dim]"
+            pnl_str = "[dim]-[/dim]"
+            if pos:
+                pos_str = f"[bold green]{pos['qty']}[/bold green]"
+                pnl = pos.get("unrealized_plpc", 0) * 100
+                color = "green" if pnl >= 0 else "red"
+                pnl_str = f"[{color}]{pnl:+.2f}%[/{color}]"
+            
+            # Signal Cell
+            vote_str = "[dim]N/A[/dim]"
+            if vote == 1: vote_str = "[bold green]BUY 🔼[/bold green]"
+            elif vote == 0: vote_str = "[bold red]SELL 🔽[/bold red]"
+            
+            table.add_row(
+                ticker, 
+                pos_str, 
+                f"₹{ltp:,.2f}", 
+                vote_str, 
+                f"{conf*100:.1f}%", 
+                pnl_str
+            )
+            
         console.print(table)
+        console.print(f"[bold white]Cash Available: ₹{account.get('buying_power', 0):,.2f} | Total Value: ₹{account.get('portfolio_value', 0):,.2f}[/bold white]\n")
     
     def run(self, run_once: bool = False):
-        console.print(f"\n[bold blue]Starting Live Trading Loop for {self.angel_symbol}...[/bold blue]")
+        console.print(f"\n[bold blue]Starting Portfolio Scanner for {', '.join(self.tickers)}...[/bold blue]")
         if self.paper_mode:
-            console.print("[bold magenta]⚠ OPERATING IN PAPER TRADING (SIMULATION) MODE ⚠[/bold magenta]")
-            console.print(f"[dim]Tracking local state in {self.state_file} and logs in {self.log_file}[/dim]")
-        console.print("[dim italic]Press Ctrl+C to stop the bot at any time.[/dim italic]\n")
+            console.print("[bold magenta]⚠ OPERATING IN SHARED PORTFOLIO PAPER MODE ⚠[/bold magenta]")
         
         while True:
             try:
                 account = self.get_account_info()
-                position = self.get_current_position()
+                all_signals = {}
                 
-                # We need ensemble confidence to pass into place_sell_order if it triggers
-                signal = self.get_signal() if not self.in_position else {}
-                ensemble = signal.get("Ensemble Voter", {})
-                is_bullish = ensemble.get("prediction", 0) == 1
-                is_confident = ensemble.get("is_confident", False)
-                conf_val = ensemble.get("confidence", 0.0)
-                
-                if self.in_position and position:
-                    unrealized_pct = float(position.get("unrealized_plpc", 0))
+                # 1. EVALUATE ALL TICKERS
+                for ticker in self.tickers:
+                    pos = self.get_current_position(ticker)
                     
-                    if unrealized_pct >= PROFIT_TARGET_PCT:
-                        console.print(f"[bold green]🎯 PROFIT TARGET HIT! Return: {unrealized_pct*100:+.2f}%[/bold green]")
-                        self.place_sell_order(reason="PROFIT TARGET", confidence=conf_val)
-                    elif unrealized_pct <= -STOP_LOSS_PCT:
-                        console.print(f"[bold red]🛑 STOP LOSS TRIGGERED! Return: {unrealized_pct*100:+.2f}%[/bold red]")
-                        self.place_sell_order(reason="STOP LOSS", confidence=conf_val)
+                    # Manage existing positions (Profit Target / Stop Loss)
+                    if pos:
+                        unrealized_pct = float(pos.get("unrealized_plpc", 0))
+                        if unrealized_pct >= PROFIT_TARGET_PCT:
+                            console.print(f"[bold green]🎯 {ticker} PROFIT TARGET HIT![/bold green]")
+                            self.place_sell_order(ticker, reason="PROFIT TARGET")
+                        elif unrealized_pct <= -STOP_LOSS_PCT:
+                            console.print(f"[bold red]🛑 {ticker} STOP LOSS TRIGGERED![/bold red]")
+                            self.place_sell_order(ticker, reason="STOP LOSS")
+                    
+                    # Generate fresh signal
+                    signal = self.get_signal(ticker)
+                    if signal:
+                        all_signals[ticker] = signal
                 
-                if not self.in_position:
-                    if is_market_open() or run_once:
-                        current_price = self.get_live_price()
-                        self._print_status(signal, account, position)
-                        
-                        if is_bullish and is_confident:
-                            console.print(f"[bold green]🚀 HIGHLY CONFIDENT BULLISH SIGNAL — Placing Buy Order![/bold green]")
-                            self.place_buy_order(current_price, confidence=conf_val)
-                        else:
-                            console.print("[dim]Signal not confident enough. Standing by...[/dim]")
-                    else:
-                        console.print("[bold yellow]🌙 Market is closed. Standing by.[/bold yellow]")
-                else:
-                    self._print_status({}, account, position)
+                # 2. PRINT DASHBOARD
+                self._print_status(all_signals, account)
+                
+                # 3. EXECUTE NEW TRADES
+                if is_market_open() or run_once:
+                    # Sort candidates by confidence (descending)
+                    candidates = []
+                    for t, sig in all_signals.items():
+                        ensemble = sig.get("Ensemble Voter", {})
+                        if ensemble.get("prediction") == 1 and ensemble.get("is_confident"):
+                            candidates.append((t, ensemble.get("confidence", 0.0)))
+                    
+                    candidates.sort(key=lambda x: x[1], reverse=True)
+                    
+                    for ticker, conf in candidates:
+                        # Check if we already have a position
+                        if not self.get_current_position(ticker):
+                            console.print(f"[bold green]🚀 Signal Detected for {ticker} (Conf: {conf*100:.1f}%) — Evaluating trade...[/bold green]")
+                            self.place_buy_order(ticker, current_price=0.0, confidence=conf)
+                            # Update account info after each buy to reflect reduced cash
+                            account = self.get_account_info()
                 
                 if run_once:
                     if self.paper_mode:
                         self._save_paper_state()
-                    console.print("\n[bold green]✅ CRON RUN COMPLETE. Exiting Script.[/bold green]")
+                    console.print("\n[bold green]✅ PORTFOLIO SCAN COMPLETE. Exiting.[/bold green]")
                     break
                     
+                # 4. SLEEP
                 if is_market_open():
-                    console.print(f"\n[dim]Market is open. Next evaluation in {CHECK_INTERVAL_SECONDS // 60} minutes...[/dim]\n")
+                    console.print(f"\n[dim]Market Open. Sleeping {CHECK_INTERVAL_SECONDS // 60}m...[/dim]\n")
                     time.sleep(CHECK_INTERVAL_SECONDS)
                 else:
                     secs = seconds_until_next_open()
-                    hours = secs // 3600
-                    mins  = (secs % 3600) // 60
-                    console.print(f"\n[bold yellow]🌙 Market is closed. Bot sleeping for {hours}h {mins}m until next NSE open.[/bold yellow]")
+                    console.print(f"\n[bold yellow]🌙 Market closed. Bot sleeping until next NSE open.[/bold yellow]")
                     time.sleep(secs)
                 
             except KeyboardInterrupt:
                 console.print("\n[bold red]Bot stopped by user.[/bold red]")
                 break
             except Exception as e:
-                logger.error(f"Unexpected error in main loop: {e}")
-                if run_once:
-                    break
-                console.print(f"[red]Error: {e}. Retrying in 60 seconds...[/red]")
+                logger.error(f"Error in main loop: {e}")
+                if run_once: break
                 time.sleep(60)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Angel One AI Trading Bot")
-    parser.add_argument("--ticker", type=str, default="RELIANCE", help="Stock ticker to trade on NSE")
-    parser.add_argument("--paper", action="store_true", help="Run in paper trading simulator mode (uses ₹1,00,000 virtual cash)")
-    parser.add_argument("--cron", action="store_true", help="Run the bot once and immediately exit (Useful for GitHub Actions)")
+    parser = argparse.ArgumentParser(description="Multi-Stock AI Trading Bot")
+    parser.add_argument("--tickers", type=str, default="RELIANCE", 
+                        help="Comma-separated stock tickers (e.g. RELIANCE,HDFCBANK,TCS)")
+    parser.add_argument("--paper", action="store_true", help="Run in paper trading mode")
+    parser.add_argument("--cron", action="store_true", help="Run once and exit")
     args = parser.parse_args()
     
-    trader = LiveTrader(args.ticker, paper_mode=args.paper)
+    ticker_list = [t.strip() for t in args.tickers.split(",")]
+    trader = LiveTrader(ticker_list, paper_mode=args.paper)
     trader.run(run_once=args.cron)
