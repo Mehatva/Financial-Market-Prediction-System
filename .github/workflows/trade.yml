@@ -5,7 +5,7 @@ on:
     # 9:15 AM to 3:30 PM IST (03:45 AM to 09:45 AM UTC)
     # The bot will execute precisely at 45 minutes past the hour.
     # Monday through Friday.
-    - cron: '45 3-9 * * 1-5'
+    - cron: '45 3,4,5,6,7,8,9 * * 1-5'
   workflow_dispatch: # Allows you to trigger it manually anytime!
 
 jobs:
@@ -16,28 +16,27 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Setup Python
         uses: actions/setup-python@v4
         with:
           python-version: '3.9'
+          cache: 'pip' # caching pip dependencies for faster runs
 
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Inject Angel One Secrets
-        run: |
-          echo "ANGEL_API_KEY=${{ secrets.ANGEL_API_KEY }}" > .env
-          echo "ANGEL_CLIENT_CODE=${{ secrets.ANGEL_CLIENT_CODE }}" >> .env
-          echo "ANGEL_PASSWORD=${{ secrets.ANGEL_PASSWORD }}" >> .env
-          echo "ANGEL_TOTP_SECRET=${{ secrets.ANGEL_TOTP_SECRET }}" >> .env
-
       - name: Run Paper Trading Bot
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
+          ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          PYTHONPATH: .
         run: |
-          export PYTHONPATH=.
           # Replace RELIANCE with any ticker you want to test
           python src/live_trader.py --ticker RELIANCE --paper --cron
           
