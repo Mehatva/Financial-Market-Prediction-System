@@ -47,7 +47,8 @@ jobs:
           # List all files to confirm existence
           echo "Listing all project files for diagnostics:"
           ls -R .
-          git add paper_state_*.json paper_trades_log_*.csv || true
+          git add paper_state_*.json || true
+          git add paper_trades_log_*.csv || true
           
           # Check if there are any changes to commit before executing git commit
           echo "Git Status before committing:"
