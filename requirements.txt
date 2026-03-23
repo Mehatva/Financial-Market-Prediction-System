@@ -9,3 +9,8 @@ beautifulsoup4
 requests
 matplotlib
 Pillow
+smartapi-python
+pyotp
+rich
+python-dotenv
+pytz
