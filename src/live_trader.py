@@ -134,7 +134,8 @@ class LiveTrader:
                 "virtual_cash": self.virtual_cash,
                 "in_position": self.in_position,
                 "entry_price": self.entry_price,
-                "position_qty": self.position_qty
+                "position_qty": self.position_qty,
+                "last_checked": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
             }
             with open(self.state_file, "w") as f:
                 json.dump(state, f, indent=4)
@@ -428,6 +429,8 @@ class LiveTrader:
                     self._print_status({}, account, position)
                 
                 if run_once:
+                    if self.paper_mode:
+                        self._save_paper_state()
                     console.print("\n[bold green]✅ CRON RUN COMPLETE. Exiting Script.[/bold green]")
                     break
                     
