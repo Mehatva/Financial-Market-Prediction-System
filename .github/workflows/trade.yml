@@ -44,15 +44,11 @@ jobs:
         run: |
           git config --global user.name "MarketBot-Action"
           git config --global user.email "bot@github.action"
-          # List all files to confirm existence
-          echo "Listing all project files for diagnostics:"
-          ls -R .
+          # Stage the state and log files
           git add paper_state_*.json || true
           git add paper_trades_log_*.csv || true
           
-          # Check if there are any changes to commit before executing git commit
-          echo "Git Status before committing:"
-          git status
+          # Only commit/push if there are actually changes to save
           if ! git diff --staged --quiet; then
             git commit -m "Update paper trading state 🤖 [skip ci]"
             git push origin main
