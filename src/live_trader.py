@@ -220,29 +220,57 @@ class LiveTrader:
         
         self.shadow_cash -= cost
         self.shadow_positions[ticker] = {
+            "type": "LONG",
             "qty": qty,
             "entry_price": price,
             "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "confidence": confidence
         }
         self._save_shadow_state()
-        self._log_shadow_result(ticker, "BUY", price, qty, reason="SHADOW_SIGNAL", confidence=confidence)
+        self._log_shadow_result(ticker, "SHADOW_BUY", price, qty, reason="SHADOW_SIGNAL", confidence=confidence)
         console.print(f"[dim blue]👻 SHADOW BUY: {ticker} @ ₹{price:,.2f} (Conf: {confidence*100:.1f}%)[/dim blue]")
+
+    def _execute_shadow_short(self, ticker, price, confidence):
+        if ticker in self.shadow_positions: return
+        
+        qty = 100
+        proceeds = qty * price
+        
+        self.shadow_cash += proceeds
+        self.shadow_positions[ticker] = {
+            "type": "SHORT",
+            "qty": qty,
+            "entry_price": price,
+            "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "confidence": confidence
+        }
+        self._save_shadow_state()
+        self._log_shadow_result(ticker, "SHADOW_SHORT", price, qty, reason="SHADOW_SIGNAL", confidence=confidence)
+        console.print(f"[dim blue]👻 SHADOW SHORT: {ticker} @ ₹{price:,.2f} (Conf: {confidence*100:.1f}%)[/dim blue]")
 
     def _execute_shadow_sell(self, ticker, price, reason="SIGNAL"):
         if ticker not in self.shadow_positions: return
         
         pos = self.shadow_positions[ticker]
         qty = pos["qty"]
-        proceeds = qty * price
-        realized_pnl = proceeds - (qty * pos["entry_price"])
+        pos_type = pos.get("type", "LONG")
         
-        self.shadow_cash += proceeds
-        self._log_shadow_result(ticker, "SELL", price, qty, reason=reason, confidence=pos["confidence"], pnl=realized_pnl)
+        if pos_type == "LONG":
+            proceeds = qty * price
+            realized_pnl = proceeds - (qty * pos["entry_price"])
+            self.shadow_cash += proceeds
+            action_str = "SHADOW_EXIT_LONG"
+        else:
+            cost = qty * price
+            realized_pnl = (qty * pos["entry_price"]) - cost
+            self.shadow_cash -= cost
+            action_str = "SHADOW_EXIT_SHORT"
+        
+        self._log_shadow_result(ticker, action_str, price, qty, reason=reason, confidence=pos["confidence"], pnl=realized_pnl)
         
         del self.shadow_positions[ticker]
         self._save_shadow_state()
-        console.print(f"[dim blue]👻 SHADOW SELL ({reason}): {ticker} @ ₹{price:,.2f} [PnL: {realized_pnl:+.2f}][/dim blue]")
+        console.print(f"[dim blue]👻 {action_str} ({reason}): {ticker} @ ₹{price:,.2f} [PnL: {realized_pnl:+.2f}][/dim blue]")
 
     def _update_shadow_positions(self):
         """Monitors and exits shadow trades based on profit targets and stop losses."""
@@ -252,7 +280,9 @@ class LiveTrader:
             
             pos = self.shadow_positions[ticker]
             entry_price = pos["entry_price"]
-            pnl_pct = (current_price - entry_price) / entry_price
+            pos_type = pos.get("type", "LONG")
+            
+            pnl_pct = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
             
             if pnl_pct >= PROFIT_TARGET_PCT:
                 self._execute_shadow_sell(ticker, current_price, reason="PROFIT TARGET")
@@ -573,10 +603,16 @@ class LiveTrader:
                     signal = self.get_signal(ticker)
                     if signal:
                         all_signals[ticker] = signal
-                        # Log/Execute Shadow Trade for ALL Buy signals to track accuracy
+                        # Log/Execute Shadow Trade for ALL signals to track accuracy in both directions
                         ensemble = signal.get("Ensemble Voter", {})
-                        if ensemble.get("prediction") == 1:
-                            self._execute_shadow_buy(ticker, self.get_live_price(ticker), ensemble.get("confidence", 0.0))
+                        pred = ensemble.get("prediction")
+                        price = self.get_live_price(ticker)
+                        conf = ensemble.get("confidence", 0.0)
+                        
+                        if pred == 1:
+                            self._execute_shadow_buy(ticker, price, conf)
+                        elif pred == 0:
+                            self._execute_shadow_short(ticker, price, conf)
                 
                 # Update shadow exits
                 self._update_shadow_positions()

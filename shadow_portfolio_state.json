@@ -1,0 +1,41 @@
+{
+    "shadow_cash": 1710365.0,
+    "shadow_positions": {
+        "RELIANCE": {
+            "type": "SHORT",
+            "qty": 100,
+            "entry_price": 1410.3,
+            "entry_time": "2026-03-24 15:21:35",
+            "confidence": 0.6008211191626094
+        },
+        "HDFCBANK": {
+            "type": "SHORT",
+            "qty": 100,
+            "entry_price": 764.75,
+            "entry_time": "2026-03-24 15:21:38",
+            "confidence": 0.5572780379372022
+        },
+        "TCS": {
+            "type": "SHORT",
+            "qty": 100,
+            "entry_price": 2399.6,
+            "entry_time": "2026-03-24 15:21:40",
+            "confidence": 0.5711855390482239
+        },
+        "ICICIBANK": {
+            "type": "SHORT",
+            "qty": 100,
+            "entry_price": 1251.6,
+            "entry_time": "2026-03-24 15:21:42",
+            "confidence": 0.576137581147683
+        },
+        "INFY": {
+            "type": "SHORT",
+            "qty": 100,
+            "entry_price": 1277.4,
+            "entry_time": "2026-03-24 15:21:45",
+            "confidence": 0.5743203814492077
+        }
+    },
+    "last_updated": "2026-03-24 15:21:45 IST"
+}
