@@ -38,12 +38,14 @@ jobs:
           PYTHONPATH: .
         run: |
           # Scanning the agreed Top 5 Nifty Stocks for Day 2 with 15m frequency
-          python src/live_trader.py --tickers "RELIANCE,HDFCBANK,TCS,ICICIBANK,INFOSYS" --paper --cron --frequency 15
+          python src/live_trader.py --tickers "RELIANCE,HDFCBANK,TCS,ICICIBANK,INFY" --paper --cron --frequency 15
           
       - name: Commit and Push State & Logs
         run: |
           git config --global user.name "MarketBot-Action"
           git config --global user.email "bot@github.action"
+          # Ensure we have the latest state before pushing (prevents conflicts)
+          git pull origin main --rebase
           # Stage the new portfolio-wide files
           git add paper_portfolio_state.json || true
           git add paper_portfolio_trades.csv || true
