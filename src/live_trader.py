@@ -74,7 +74,16 @@ def seconds_until_next_open() -> int:
 
 class LiveTrader:
     def __init__(self, tickers: list, paper_mode: bool = False):
-        self.tickers = [t.upper() for t in tickers]
+        # Normalize tickers: INFOSYS -> INFY for Angel One
+        normalized_tickers = []
+        for t in tickers:
+            t_up = t.strip().upper()
+            if t_up == "INFOSYS":
+                normalized_tickers.append("INFY")
+            else:
+                normalized_tickers.append(t_up)
+                
+        self.tickers = normalized_tickers
         self.angel_info = {}
         
         for t in self.tickers:
@@ -344,12 +353,12 @@ class LiveTrader:
         
     def get_signal(self, ticker: str) -> dict:
         try:
-            df_raw = fetch_stock_data(ticker, period="60d", interval="1h")
+            df_raw = fetch_stock_data(ticker, period="100d", interval="1h")
             if df_raw.empty:
                 return {}
             
             sentiment = fetch_news_sentiment(ticker)
-            df_features = add_features(df_raw, current_sentiment=sentiment, timeframe="hourly")
+            df_features = add_features(df_raw, current_sentiment=sentiment, timeframe="hourly", training=False)
             
             if df_features.empty:
                 return {}

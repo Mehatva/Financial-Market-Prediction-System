@@ -117,6 +117,10 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h") -> 
     if df_new.empty:
         return df_new
         
+    # Standardize features for model compatibility (yfinance adds these by default)
+    df_new['Dividends'] = 0.0
+    df_new['Stock Splits'] = 0.0
+    
     # Fetch Market Context (VIX & SPY) using yfinance since they are international indices
     logger.info("Fetching market context data using yfinance...")
     is_indian = True  # We are assuming NSE for this bot

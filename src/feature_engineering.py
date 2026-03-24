@@ -18,25 +18,23 @@ def compute_rsi(data: pd.Series, window: int = 14) -> pd.Series:
     return 100.0 - (100.0 / (1.0 + rs))
 
 def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
-                 move_threshold: float = 0.005, timeframe: str = "daily") -> pd.DataFrame:
+                 move_threshold: float = 0.005, timeframe: str = "daily",
+                 training: bool = True) -> pd.DataFrame:
     """
-    Adds advanced technical indicator features and the target variable to the DataFrame.
+    Adds advanced technical indicator features and optionally the target variable to the DataFrame.
 
     Args:
-        df: Raw OHLCV DataFrame from yfinance.
+        df: Raw OHLCV DataFrame.
         current_sentiment: Optional float from news sentiment analysis.
-        move_threshold: Minimum next-bar absolute return to keep a row (default 0.5%).
-        timeframe: 'daily' (default) or 'hourly'. Controls rolling window sizes so that
-                   indicators represent the same real-world duration regardless of bar size.
-                   Hourly multiplier = 6.5 trading hours per day ≈ 7x daily windows.
+        move_threshold: Minimum next-bar absolute return (deprecated for Triple Barrier).
+        timeframe: 'daily' (default) or 'hourly'.
+        training: If True (default), calculates Triple Barrier target labels and drops trailing rows.
+                 If False, skips label Generation and keeps all rows (used for live inference).
     """
-    logger.info(f"Starting feature engineering for timeframe='{timeframe}'...")
+    logger.info(f"Starting feature engineering (training={training}, timeframe='{timeframe}')...")
     data = df.copy()
 
     # ── Timeframe-aware window scaling ───────────────────────────────────────
-    # Daily:  SMA_20  = 20 days     | Hourly: ~140 hourly bars ≈ 3 calendar weeks
-    # Daily:  SMA_50  = 50 days     | Hourly: ~350 hourly bars
-    # We use a sensible scale factor: 1 trading day ≈ 7 hourly bars (6.5h rounded)
     W = 7 if timeframe == "hourly" else 1    # window multiplier
 
     # 1. Moving Averages
@@ -58,13 +56,11 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
         data['Day_Sin'] = np.sin(2 * np.pi * dt.dt.dayofweek / 7.0)
         data['Day_Cos'] = np.cos(2 * np.pi * dt.dt.dayofweek / 7.0)
     else:
-        # Fallback if no time column, though theoretically impossible from yfinance
         data['Hour_Sin'] = 0.0
         data['Hour_Cos'] = 0.0
         data['Day_Sin'] = 0.0
         data['Day_Cos'] = 0.0
 
-    
     high_low = data['High'] - data['Low']
     high_close = np.abs(data['High'] - data['Close'].shift())
     low_close = np.abs(data['Low'] - data['Close'].shift())
@@ -93,45 +89,34 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     # 6. Candlestick Pattern Features (rule-based)
     data = add_candle_pattern_features(data)
 
-    # ── TRIPLE BARRIER TARGET VARIABLE ───────────────────────────────────────
-    # Instead of noisy next-bar returns, we predict if a profit target is hit 
-    # before a stop loss within a specific time horizon.
-    profit_target = 0.015  # 1.5%
-    stop_loss = 0.010      # 1.0%
-    horizon = 24 if timeframe == "hourly" else 5  # 24 hours or 5 days
-    
-    # Store future high/low returns
-    future_high_returns = pd.DataFrame({i: (data['High'].shift(-i) - data['Close']) / data['Close'] for i in range(1, horizon+1)})
-    future_low_returns = pd.DataFrame({i: (data['Low'].shift(-i) - data['Close']) / data['Close'] for i in range(1, horizon+1)})
-    
-    hit_profit = future_high_returns >= profit_target
-    hit_stop = future_low_returns <= -stop_loss
-    
-    # Determine the step (1 to horizon) where it first hits
-    profit_hit_step = hit_profit.idxmax(axis=1)
-    stop_hit_step = hit_stop.idxmax(axis=1)
-    
-    profit_any = hit_profit.any(axis=1)
-    stop_any = hit_stop.any(axis=1)
-    
-    # If both hit, we compare the index to see which hit first.
-    # If hit on the same day/hour, assume stop loss for conservatism.
-    profit_first = profit_any & (~stop_any | (profit_hit_step < stop_hit_step))
-    data['Target'] = profit_first.astype(int)
-    
-    # We must drop the last `horizon` rows because their outcome is fully unknown
-    data = data.iloc[:-horizon].copy()
+    if training:
+        # ── TRIPLE BARRIER TARGET VARIABLE ───────────────────────────────────────
+        profit_target = 0.015  # 1.5%
+        stop_loss = 0.010      # 1.0%
+        horizon = 24 if timeframe == "hourly" else 5
+        
+        future_high_returns = pd.DataFrame({i: (data['High'].shift(-i) - data['Close']) / data['Close'] for i in range(1, horizon+1)})
+        future_low_returns = pd.DataFrame({i: (data['Low'].shift(-i) - data['Close']) / data['Close'] for i in range(1, horizon+1)})
+        
+        hit_profit = future_high_returns >= profit_target
+        hit_stop = future_low_returns <= -stop_loss
+        
+        profit_hit_step = hit_profit.idxmax(axis=1)
+        stop_hit_step = hit_stop.idxmax(axis=1)
+        
+        profit_any = hit_profit.any(axis=1)
+        stop_any = hit_stop.any(axis=1)
+        
+        profit_first = profit_any & (~stop_any | (profit_hit_step < stop_hit_step))
+        data['Target'] = profit_first.astype(int)
+        
+        # We must drop the last `horizon` rows because their outcome is fully unknown
+        data = data.iloc[:-horizon].copy()
 
     # Drop NaN rows from rolling windows / lags
     initial_rows = len(data)
     data = data.dropna()
     logger.info(f"Dropped {initial_rows - len(data)} rows containing NaN features.")
 
-    # ── MOVE THRESHOLD FILTER ─────────────────────────────────────────────────
-    # With Triple Barrier, we don't necessarily need a strict move filter since the 
-    # barrier handles flat markets natively (Target=0 if no target hit).
-    # But we can keep it for edge cases or remove it entirely. Currently removed.
-
-    logger.info("Advanced feature engineering complete.")
     return data
 
