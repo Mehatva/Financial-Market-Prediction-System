@@ -2,10 +2,10 @@ name: India Market Bot
 
 on:
   schedule:
-    # 9:15 AM to 3:30 PM IST (03:45 AM to 09:45 AM UTC)
-    # The bot will execute precisely at 45 minutes past the hour.
-    # Monday through Friday.
-    - cron: '45 3,4,5,6,7,8,9 * * 1-5'
+    # 9:15 AM to 3:30 PM IST (03:45 AM to 10:00 AM UTC)
+    # This runs every 15 minutes starting from 9:15 AM IST.
+    - cron: '45 3 * * 1-5'
+    - cron: '*/15 4,5,6,7,8,9 * * 1-5'
   workflow_dispatch: # Allows you to trigger it manually anytime!
 
 jobs:

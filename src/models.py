@@ -179,7 +179,7 @@ class MarketPredictor:
             "Gradient Boosting", "Candle Pattern GBM"
         ]
         # Confidence threshold: only count predictions where P(class) >= this
-        self.confidence_threshold = 0.65
+        self.confidence_threshold = params.get("threshold", 0.65)
 
     def save_models(self, dir_path: str):
         """Saves all models and the scaler to the specified directory."""
