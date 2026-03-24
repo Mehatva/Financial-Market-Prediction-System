@@ -573,6 +573,32 @@ class LiveTrader:
             )
             
         console.print(table)
+        
+        # Shadow Portfolio Table
+        if self.shadow_positions:
+            shadow_table = Table(title=f"[bold blue]👻 Shadow Portfolio Status[/bold blue]")
+            shadow_table.add_column("Ticker", style="cyan")
+            shadow_table.add_column("Type", style="white")
+            shadow_table.add_column("Entry", style="white")
+            shadow_table.add_column("LTP", style="white")
+            shadow_table.add_column("PnL%", style="white")
+            
+            for ticker, pos in self.shadow_positions.items():
+                ltp = self.get_live_price(ticker)
+                entry = pos["entry_price"]
+                pos_type = pos.get("type", "LONG")
+                pnl = ((ltp - entry) / entry if pos_type == "LONG" else (entry - ltp) / entry) * 100
+                color = "green" if pnl >= 0 else "red"
+                
+                shadow_table.add_row(
+                    ticker,
+                    f"[bold]{pos_type}[/bold]",
+                    f"₹{entry:,.2f}",
+                    f"₹{ltp:,.2f}",
+                    f"[{color}]{pnl:+.2f}%[/{color}]"
+                )
+            console.print(shadow_table)
+
         console.print(f"[bold white]Cash Available: ₹{account.get('buying_power', 0):,.2f} | Total Value: ₹{account.get('portfolio_value', 0):,.2f}[/bold white]\n")
     
     def run(self, run_once: bool = False):
