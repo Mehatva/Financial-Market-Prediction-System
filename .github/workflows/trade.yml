@@ -37,8 +37,8 @@ jobs:
           ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
           PYTHONPATH: .
         run: |
-          # Scanning the agreed Top 5 Nifty Stocks for Day 2
-          python src/live_trader.py --tickers "RELIANCE,HDFCBANK,TCS,ICICIBANK,INFOSYS" --paper --cron
+          # Scanning the agreed Top 5 Nifty Stocks for Day 2 with 15m frequency
+          python src/live_trader.py --tickers "RELIANCE,HDFCBANK,TCS,ICICIBANK,INFOSYS" --paper --cron --frequency 15
           
       - name: Commit and Push State & Logs
         run: |
