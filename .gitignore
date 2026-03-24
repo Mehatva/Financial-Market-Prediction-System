@@ -3,5 +3,5 @@ __pycache__/
 *.pyc
 .DS_Store
 .env
-logs/
+# logs/
 src/data_cache/OpenAPIScripMaster.json
