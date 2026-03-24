@@ -41,6 +41,8 @@ DEFAULT_CHECK_INTERVAL_SECONDS = 900  # 15 minutes
 POSITION_PCT = 0.95
 PROFIT_TARGET_PCT = 0.015
 STOP_LOSS_PCT = 0.010
+TRAILING_STOP_ACTIVATION_PCT = 0.010  # 1.0% profit triggers trailing stop
+TRAILING_STOP_CALLBACK_PCT = 0.005    # 0.5% drop from high triggers exit
 
 ET_TZ = pytz.timezone("Asia/Kolkata")
 MARKET_OPEN_HOUR  = 9
@@ -109,7 +111,10 @@ class LiveTrader:
         self.models_dir = "models/live_trader"
         self._models_loaded = False
         
-        if os.path.exists(self.models_dir):
+        # Check if retraining is needed (Model age > 7 days)
+        self._check_retrain_needed()
+        
+        if os.path.exists(self.models_dir) and self._models_loaded: # Only attempt to load if not marked for retraining
             try:
                 self.predictor.load_models(self.models_dir)
                 self._models_loaded = True
@@ -140,6 +145,24 @@ class LiveTrader:
         self.shadow_log_file = "logs/shadow_results.csv"
         self._load_shadow_state()
             
+    def _check_retrain_needed(self):
+        """Checks if models are older than 7 days and forces retraining if so."""
+        scaler_path = os.path.join(self.models_dir, "scaler.pkl")
+        if os.path.exists(scaler_path):
+            mtime = os.path.getmtime(scaler_path)
+            last_train = datetime.fromtimestamp(mtime)
+            age_days = (datetime.now() - last_train).days
+            if age_days >= 7:
+                logger.info(f"Models are {age_days} days old. Forcing weekly retrain...")
+                self._models_loaded = False
+                # Optionally clear models to be sure
+                # import shutil
+                # if os.path.exists(self.models_dir): shutil.rmtree(self.models_dir)
+            else:
+                logger.info(f"Models are {age_days} days old. (Threshold: 7 days)")
+        else:
+            logger.info("No existing models found. Initial training will be triggered.")
+
     def _load_paper_state(self):
         if os.path.exists(self.state_file):
             try:
@@ -223,6 +246,7 @@ class LiveTrader:
             "type": "LONG",
             "qty": qty,
             "entry_price": price,
+            "best_price": price, # High water mark for trailing stop
             "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "confidence": confidence
         }
@@ -241,6 +265,7 @@ class LiveTrader:
             "type": "SHORT",
             "qty": qty,
             "entry_price": price,
+            "best_price": price, # Low water mark for trailing stop
             "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "confidence": confidence
         }
@@ -273,21 +298,48 @@ class LiveTrader:
         console.print(f"[dim blue]👻 {action_str} ({reason}): {ticker} @ ₹{price:,.2f} [PnL: {realized_pnl:+.2f}][/dim blue]")
 
     def _update_shadow_positions(self):
-        """Monitors and exits shadow trades based on profit targets and stop losses."""
+        """Monitors and exits shadow trades based on profit targets, stop losses, and trailing stops."""
         for ticker in list(self.shadow_positions.keys()):
             current_price = self.get_live_price(ticker)
             if current_price <= 0: continue
             
             pos = self.shadow_positions[ticker]
             entry_price = pos["entry_price"]
+            if "best_price" not in pos:
+                pos["best_price"] = entry_price
+            best_price = pos["best_price"]
             pos_type = pos.get("type", "LONG")
             
-            pnl_pct = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
+            # 1. Update Best Price (High Water Mark)
+            if pos_type == "LONG":
+                if current_price > best_price:
+                    pos["best_price"] = current_price
+                    best_price = current_price
+            else: # SHORT
+                if current_price < best_price:
+                    pos["best_price"] = current_price
+                    best_price = current_price
             
+            # 2. Calculate Returns
+            pnl_pct = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
+            best_pnl_pct = (best_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - best_price) / entry_price
+            
+            # 3. Check Trailing Stop
+            # If we've hit activation threshold, check for callback (pullback from best price)
+            if best_pnl_pct >= TRAILING_STOP_ACTIVATION_PCT:
+                callback_pct = (best_price - current_price) / best_price if pos_type == "LONG" else (current_price - best_price) / best_price
+                if callback_pct >= TRAILING_STOP_CALLBACK_PCT:
+                    self._execute_shadow_sell(ticker, current_price, reason="TRAILING STOP")
+                    continue
+
+            # 4. Check Hard Profit Target & Stop Loss
             if pnl_pct >= PROFIT_TARGET_PCT:
                 self._execute_shadow_sell(ticker, current_price, reason="PROFIT TARGET")
             elif pnl_pct <= -STOP_LOSS_PCT:
                 self._execute_shadow_sell(ticker, current_price, reason="STOP LOSS")
+            
+            # Save updated best_price
+            self._save_shadow_state()
 
     def _log_shadow_trade(self, ticker, signal_data):
         """Logs every signal generated by the AI, regardless of confidence."""
@@ -419,6 +471,7 @@ class LiveTrader:
                 self.positions[ticker] = {
                     "qty": qty,
                     "entry_price": current_price,
+                    "best_price": current_price, # High water mark for trailing stop
                     "symbol": info["symbol"],
                     "token": info["token"]
                 }
@@ -620,9 +673,31 @@ class LiveTrader:
                 for ticker in self.tickers:
                     pos = self.get_current_position(ticker)
                     
-                    # Manage existing positions (Profit Target / Stop Loss)
-                    if pos:
+                    # Manage existing positions (Profit Target / Stop Loss / Trailing Stop)
+                    if pos and self.paper_mode:
+                        ltp = pos["current_price"]
+                        entry = pos["avg_entry_price"]
+                        # Get best_price from persistent state
+                        repo_pos = self.positions.get(ticker, {})
+                        best_price = repo_pos.get("best_price", entry)
+                        
+                        # Update Best Price
+                        if ltp > best_price:
+                            repo_pos["best_price"] = ltp
+                            best_price = ltp
+                            self._save_paper_state()
+                            
                         unrealized_pct = float(pos.get("unrealized_plpc", 0))
+                        best_pnl_pct = (best_price - entry) / entry if entry > 0 else 0
+                        
+                        # Check Trailing Stop
+                        if best_pnl_pct >= TRAILING_STOP_ACTIVATION_PCT:
+                            callback_pct = (best_price - ltp) / best_price if best_price > 0 else 0
+                            if callback_pct >= TRAILING_STOP_CALLBACK_PCT:
+                                console.print(f"[bold red]🎣 {ticker} TRAILING STOP TRIGGERED![/bold red]")
+                                self.place_sell_order(ticker, reason="TRAILING STOP")
+                                continue
+
                         if unrealized_pct >= PROFIT_TARGET_PCT:
                             console.print(f"[bold green]🎯 {ticker} PROFIT TARGET HIT![/bold green]")
                             self.place_sell_order(ticker, reason="PROFIT TARGET")
