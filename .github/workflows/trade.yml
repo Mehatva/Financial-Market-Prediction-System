@@ -47,6 +47,7 @@ jobs:
           # Stage the new portfolio-wide files
           git add paper_portfolio_state.json || true
           git add paper_portfolio_trades.csv || true
+          git add logs/ || true
           
           # Only commit/push if there are actually changes to save
           if ! git diff --staged --quiet; then
