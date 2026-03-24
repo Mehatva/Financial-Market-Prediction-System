@@ -128,35 +128,43 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h") -> 
     index_ticker = "^NSEI" if is_indian else "SPY"
     
     try:
-        vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
-        spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
+        # Use a slightly longer period for context to ensure we have data for ffill
+        context_period = "max" if period in ["1d", "5d", "7d"] else period
+        vix = yf.Ticker(vix_ticker).history(period=context_period, interval=interval)
+        spy = yf.Ticker(index_ticker).history(period=context_period, interval=interval)
         
+        # Fallback for India VIX (sometimes flaky on yfinance for small intervals)
+        if vix.empty and is_indian:
+            logger.warning(f"Failed to fetch {vix_ticker} for interval {interval}. Falling back to daily VIX.")
+            vix = yf.Ticker(vix_ticker).history(period=context_period, interval="1d")
+            
         if not vix.empty:
             if vix.index.tz is None: vix.index = vix.index.tz_localize('UTC')
             else: vix.index = vix.index.tz_convert('UTC')
             vix_close = vix[['Close']].rename(columns={'Close': 'VIX_Close'})
-            df_new = pd.merge_asof(df_new, vix_close, left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('4h'))
+            # Increase tolerance to 1 day to ensure we catch the last available VIX even on weekends/holidays
+            df_new = pd.merge_asof(df_new.sort_index(), vix_close.sort_index(), left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('1d'))
         else:
-            df_new['VIX_Close'] = pd.NA
+            df_new['VIX_Close'] = 0.0 # Default to 0 if everything fails
             
         if not spy.empty:
             if spy.index.tz is None: spy.index = spy.index.tz_localize('UTC')
             else: spy.index = spy.index.tz_convert('UTC')
             spy_data = spy[['Close']].rename(columns={'Close': 'SPY_Close'})
             spy_data['SPY_Return'] = spy_data['SPY_Close'].pct_change()
-            df_new = pd.merge_asof(df_new, spy_data, left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('4h'))
+            df_new = pd.merge_asof(df_new.sort_index(), spy_data.sort_index(), left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('1d'))
         else:
-            df_new['SPY_Close'] = pd.NA
+            df_new['SPY_Close'] = 0.0
             df_new['SPY_Return'] = 0.0
             
-        df_new['VIX_Close'] = df_new['VIX_Close'].ffill().bfill()
-        df_new['SPY_Close'] = df_new['SPY_Close'].ffill().bfill()
+        df_new['VIX_Close'] = df_new['VIX_Close'].ffill().fillna(0.0)
+        df_new['SPY_Close'] = df_new['SPY_Close'].ffill().fillna(0.0)
         df_new['SPY_Return'] = df_new['SPY_Return'].fillna(0.0)
     except Exception as e:
         logger.error(f"Error merging yfinance context data: {e}. Returning bare df.")
-        df_new['VIX_Close'] = 0.0
-        df_new['SPY_Close'] = 0.0
-        df_new['SPY_Return'] = 0.0
+        if 'VIX_Close' not in df_new.columns: df_new['VIX_Close'] = 0.0
+        if 'SPY_Close' not in df_new.columns: df_new['SPY_Close'] = 0.0
+        if 'SPY_Return' not in df_new.columns: df_new['SPY_Return'] = 0.0
         
     # Reset index to match previous behavior
     df = df_new.reset_index()

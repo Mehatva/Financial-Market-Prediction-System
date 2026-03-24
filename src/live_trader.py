@@ -105,7 +105,7 @@ class LiveTrader:
             console.print("[bold red]CRITICAL: Failed to connect to Angel One SmartAPI. Check .env credentials.[/bold red]")
             sys.exit(1)
             
-        self.predictor = MarketPredictor()
+        self.predictor = MarketPredictor(params={"ticker": ",".join(tickers), "skip_dl": True})
         self.models_dir = "models/live_trader"
         self._models_loaded = False
         
@@ -515,13 +515,18 @@ class LiveTrader:
                 return {}
             
             if not self._models_loaded:
-                train_data = df_features.iloc[:-1].copy()
-                if len(train_data) > 50:
-                    console.print(f"[yellow]Training models for {ticker} (First run)...[/yellow]")
-                    self.predictor.train_models(train_data)
+                # For the initial training, we need more data to ensure we have both classes (0 and 1)
+                console.print(f"[yellow]Training models for {ticker} (First run)...[/yellow]")
+                df_train_raw = fetch_stock_data(ticker, period="365d", interval=self.interval)
+                df_train_features = add_features(df_train_raw, current_sentiment=sentiment, timeframe="hourly", training=True)
+                
+                if not df_train_features.empty and len(df_train_features) > 50:
+                    self.predictor.train_models(df_train_features)
                     self.predictor.save_models(self.models_dir)
                     self._models_loaded = True
                     console.print(f"[green]✔ Models trained successfully for {ticker}![/green]")
+                else:
+                    logger.warning(f"Insufficient training data for {ticker} even with 365d lookback.")
                 
             last_row = df_features.tail(1).copy()
             res = self.predictor.infer_live(last_row)

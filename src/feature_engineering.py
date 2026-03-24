@@ -47,19 +47,34 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     data['BB_Upper'] = data['SMA_20'] + (data['Volatility_20'] * 2)
     data['BB_Lower'] = data['SMA_20'] - (data['Volatility_20'] * 2)
 
-    # 2b. Cyclical Time Features
+    # 2b. Cyclical Time Features (Market Hours Focused)
     time_col = 'Datetime' if 'Datetime' in data.columns else 'Date'
     if time_col in data.columns:
         dt = pd.to_datetime(data[time_col])
+        # General 24h Cyclical
         data['Hour_Sin'] = np.sin(2 * np.pi * dt.dt.hour / 24.0)
         data['Hour_Cos'] = np.cos(2 * np.pi * dt.dt.hour / 24.0)
         data['Day_Sin'] = np.sin(2 * np.pi * dt.dt.dayofweek / 7.0)
         data['Day_Cos'] = np.cos(2 * np.pi * dt.dt.dayofweek / 7.0)
+        
+        # Indian Market Specific (9:15 AM - 3:30 PM IST)
+        # Convert to IST for logic (approximate using UTC offset)
+        ist_dt = dt.dt.tz_convert('Asia/Kolkata') if dt.dt.tz is not None else dt
+        market_open = ist_dt.dt.hour * 60 + ist_dt.dt.minute - (9 * 60 + 15)
+        # Normalize to 0-1 range (375 min total market time)
+        data['Market_Mins_Pct'] = (market_open / 375.0).clip(0, 1)
+        # Proximity to 3:30 PM close (inverse)
+        data['Close_Proximity'] = (375 - market_open).clip(0, 375) / 375.0
+        # High-volatility end-of-day flag (3:00 PM - 3:30 PM)
+        data['Is_EOD_Vol'] = ((ist_dt.dt.hour == 15) & (ist_dt.dt.minute >= 0)).astype(int)
     else:
         data['Hour_Sin'] = 0.0
         data['Hour_Cos'] = 0.0
         data['Day_Sin'] = 0.0
         data['Day_Cos'] = 0.0
+        data['Market_Mins_Pct'] = 0.5
+        data['Close_Proximity'] = 0.5
+        data['Is_EOD_Vol'] = 0
 
     high_low = data['High'] - data['Low']
     high_close = np.abs(data['High'] - data['Close'].shift())

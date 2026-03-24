@@ -5,3 +5,4 @@ __pycache__/
 .env
 # logs/
 src/data_cache/OpenAPIScripMaster.json
+models/
