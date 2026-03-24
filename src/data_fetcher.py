@@ -121,50 +121,61 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h") -> 
     df_new['Dividends'] = 0.0
     df_new['Stock Splits'] = 0.0
     
-    # Fetch Market Context (VIX & SPY) using yfinance since they are international indices
-    logger.info("Fetching market context data using yfinance...")
-    is_indian = True  # We are assuming NSE for this bot
-    vix_ticker = "^INDIAVIX" if is_indian else "^VIX"
-    index_ticker = "^NSEI" if is_indian else "SPY"
+    # Fetch Market Context (VIX & Nifty) using SmartAPI for zero-latency
+    logger.info("Fetching market context data using SmartAPI (Zero-Latency)...")
     
-    try:
-        # Use a slightly longer period for context to ensure we have data for ffill
-        context_period = "max" if period in ["1d", "5d", "7d"] else period
-        vix = yf.Ticker(vix_ticker).history(period=context_period, interval=interval)
-        spy = yf.Ticker(index_ticker).history(period=context_period, interval=interval)
-        
-        # Fallback for India VIX (sometimes flaky on yfinance for small intervals)
-        if vix.empty and is_indian:
-            logger.warning(f"Failed to fetch {vix_ticker} for interval {interval}. Falling back to daily VIX.")
-            vix = yf.Ticker(vix_ticker).history(period=context_period, interval="1d")
-            
-        if not vix.empty:
-            if vix.index.tz is None: vix.index = vix.index.tz_localize('UTC')
-            else: vix.index = vix.index.tz_convert('UTC')
-            vix_close = vix[['Close']].rename(columns={'Close': 'VIX_Close'})
-            # Increase tolerance to 1 day to ensure we catch the last available VIX even on weekends/holidays
-            df_new = pd.merge_asof(df_new.sort_index(), vix_close.sort_index(), left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('1d'))
-        else:
-            df_new['VIX_Close'] = 0.0 # Default to 0 if everything fails
-            
-        if not spy.empty:
-            if spy.index.tz is None: spy.index = spy.index.tz_localize('UTC')
-            else: spy.index = spy.index.tz_convert('UTC')
-            spy_data = spy[['Close']].rename(columns={'Close': 'SPY_Close'})
-            spy_data['SPY_Return'] = spy_data['SPY_Close'].pct_change()
-            df_new = pd.merge_asof(df_new.sort_index(), spy_data.sort_index(), left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('1d'))
-        else:
-            df_new['SPY_Close'] = 0.0
-            df_new['SPY_Return'] = 0.0
-            
-        df_new['VIX_Close'] = df_new['VIX_Close'].ffill().fillna(0.0)
-        df_new['SPY_Close'] = df_new['SPY_Close'].ffill().fillna(0.0)
-        df_new['SPY_Return'] = df_new['SPY_Return'].fillna(0.0)
-    except Exception as e:
-        logger.error(f"Error merging yfinance context data: {e}. Returning bare df.")
-        if 'VIX_Close' not in df_new.columns: df_new['VIX_Close'] = 0.0
-        if 'SPY_Close' not in df_new.columns: df_new['SPY_Close'] = 0.0
-        if 'SPY_Return' not in df_new.columns: df_new['SPY_Return'] = 0.0
+    context_assets = {
+        "VIX_Close": {"symbol": "India VIX", "token": "99926017"},
+        "SPY_Close": {"symbol": "Nifty 50", "token": "99926000"} # Using Nifty 50 as the direct local index
+    }
+    
+    for col_name, info in context_assets.items():
+        try:
+            ctx_params = {
+                "exchange": "NSE",
+                "symboltoken": info["token"],
+                "interval": angel_interval,
+                "fromdate": from_date_str,
+                "todate": to_date_str
+            }
+            res = client.getCandleData(ctx_params)
+            if res and res.get('status') and res.get('data'):
+                ctx_df = pd.DataFrame(res['data'], columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
+                ctx_df['Datetime'] = pd.to_datetime(ctx_df['Datetime'], utc=True)
+                ctx_df.set_index('Datetime', inplace=True)
+                
+                # Take only the Close column
+                ctx_close = ctx_df[['Close']].rename(columns={'Close': f"{col_name}_Val"})
+                
+                # Merge into main df
+                df_new = pd.merge_asof(
+                    df_new.sort_index(), 
+                    ctx_close.sort_index(), 
+                    left_index=True, 
+                    right_index=True, 
+                    direction='backward', 
+                    tolerance=pd.Timedelta('1d')
+                )
+                
+                # Rename to final column names and calculate returns for SPY (Index)
+                df_new[col_name] = df_new[f"{col_name}_Val"]
+                if col_name == "SPY_Close":
+                    df_new['SPY_Return'] = df_new[col_name].pct_change().fillna(0.0)
+                
+                # Cleanup temporary column
+                df_new.drop(columns=[f"{col_name}_Val"], inplace=True)
+            else:
+                logger.warning(f"SmartAPI failed to fetch {info['symbol']}. Defaulting to 0.0.")
+                df_new[col_name] = 0.0
+                if col_name == "SPY_Close": df_new['SPY_Return'] = 0.0
+        except Exception as e:
+            logger.error(f"Error merging SmartAPI context data for {info['symbol']}: {e}")
+            df_new[col_name] = 0.0
+            if col_name == "SPY_Close": df_new['SPY_Return'] = 0.0
+
+    df_new['VIX_Close'] = df_new['VIX_Close'].ffill().fillna(0.0)
+    df_new['SPY_Close'] = df_new['SPY_Close'].ffill().fillna(0.0)
+    df_new['SPY_Return'] = df_new['SPY_Return'].fillna(0.0)
         
     # Reset index to match previous behavior
     df = df_new.reset_index()
