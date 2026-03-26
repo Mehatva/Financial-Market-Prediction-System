@@ -21,7 +21,7 @@ class TelegramHandler:
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
 
     async def send_message(self, text: str, parse_mode: str = "HTML") -> bool:
-        """Sends a message to the configured Telegram chat."""
+        """Sends a message to the configured Telegram chat with HTML fallback."""
         if not self.enabled:
             return False
             
@@ -33,6 +33,13 @@ class TelegramHandler:
                     "parse_mode": parse_mode
                 }
                 response = await client.post(self.base_url, json=payload)
+                
+                # If HTML mode fails (status 400), try again in plain text
+                if response.status_code != 200:
+                    logger.warning(f"Telegram HTML send failed ({response.status_code}). Falling back to plain text.")
+                    payload.pop("parse_mode")
+                    response = await client.post(self.base_url, json=payload)
+                    
                 response.raise_for_status()
                 return True
         except Exception as e:
@@ -47,14 +54,13 @@ class TelegramHandler:
             
         msg = (
             f"{emoji} <b>AI TRADE ALERT: {action}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"--------------------\n"
             f"<b>Stock:</b> <code>{ticker}</code>\n"
-            f"<b>Price:</b> ₹{price:.2f}\n"
+            f"<b>Price:</b> Rs.{price:.2f}\n"
             f"<b>Confidence:</b> {confidence*100:.1f}%\n"
         )
         
         if meta:
-            # Extract key technicals for depth
             msg += f"<b>Indicators:</b>\n"
             if 'RSI_14' in meta: msg += f"• RSI: {meta['RSI_14']:.1f}\n"
             if 'MACD' in meta: msg += f"• MACD: {'POS' if meta['MACD'] > 0 else 'NEG'}\n"
@@ -72,9 +78,9 @@ class TelegramHandler:
         
         msg = (
             f"📊 <b>{title}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Net Worth:</b> ₹{total_value:,.2f}\n"
-            f"<b>Free Cash:</b> ₹{cash:,.2f}\n"
+            f"--------------------\n"
+            f"<b>Net Worth:</b> Rs.{total_value:,.2f}\n"
+            f"<b>Free Cash:</b> Rs.{cash:,.2f}\n"
             f"<b>Positions:</b> {active_pos}\n"
             f"<b>Performance:</b> {pnl_emoji} {daily_pnl:+.2f}%\n"
             f"\n📅 <i>{datetime.now().strftime('%Y-%m-%d %H:%M')}</i>"
@@ -86,7 +92,7 @@ class TelegramHandler:
         if not signals_found:
             return await self.send_message("🔍 <b>Scan Complete</b>: No strong AI signals detected in this cycle.")
             
-        msg = "🎯 <b>AI SCAN SIGNALS DETECTED</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        msg = "🎯 <b>AI SCAN SIGNALS DETECTED</b>\n--------------------\n"
         for sig in signals_found:
             msg += f"• <code>{sig['ticker']}</code>: <b>{sig['action']}</b> ({sig['conf']})\n"
             
