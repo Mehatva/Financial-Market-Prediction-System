@@ -20,7 +20,7 @@ class TelegramHandler:
         
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
 
-    async def send_message(self, text: str, parse_mode: str = "Markdown") -> bool:
+    async def send_message(self, text: str, parse_mode: str = "HTML") -> bool:
         """Sends a message to the configured Telegram chat."""
         if not self.enabled:
             return False
@@ -46,16 +46,16 @@ class TelegramHandler:
             emoji = "💰"
             
         msg = (
-            f"{emoji} *AI TRADE ALERT: {action}*\n"
+            f"{emoji} <b>AI TRADE ALERT: {action}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"*Stock:* `{ticker}`\n"
-            f"*Price:* ₹{price:.2f}\n"
-            f"*Confidence:* {confidence*100:.1f}%\n"
+            f"<b>Stock:</b> <code>{ticker}</code>\n"
+            f"<b>Price:</b> ₹{price:.2f}\n"
+            f"<b>Confidence:</b> {confidence*100:.1f}%\n"
         )
         if reason:
-            msg += f"*Reason:* {reason}\n"
+            msg += f"<b>Reason:</b> {reason}\n"
             
-        msg += f"\n_Timestamp: {datetime.now().strftime('%H:%M:%S')}_"
+        msg += f"\n<i>Timestamp: {datetime.now().strftime('%H:%M:%S')}</i>"
         return await self.send_message(msg)
 
     async def send_portfolio_summary(self, title: str, cash: float, total_value: float, active_pos: int, daily_pnl: float = 0.0):
@@ -63,13 +63,13 @@ class TelegramHandler:
         pnl_emoji = "📈" if daily_pnl >= 0 else "📉"
         
         msg = (
-            f"📊 *{title}*\n"
+            f"📊 <b>{title}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"*Total Value:* ₹{total_value:,.2f}\n"
-            f"*Cash:* ₹{cash:,.2f}\n"
-            f"*Active Positions:* {active_pos}\n"
-            f"{pnl_emoji} *Daily P&L:* {daily_pnl:+.2f}%\n"
-            f"\n_Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}_"
+            f"<b>Total Value:</b> ₹{total_value:,.2f}\n"
+            f"<b>Cash:</b> ₹{cash:,.2f}\n"
+            f"<b>Active Positions:</b> {active_pos}\n"
+            f"{pnl_emoji} <b>Daily P&L:</b> {daily_pnl:+.2f}%\n"
+            f"\n<i>Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}</i>"
         )
         return await self.send_message(msg)
 

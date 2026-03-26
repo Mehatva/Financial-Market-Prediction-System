@@ -2,7 +2,16 @@ venv/
 __pycache__/
 *.pyc
 .DS_Store
-.env
+.env*
 # logs/
 src/data_cache/OpenAPIScripMaster.json
 models/
+postgres_data/
+*.json
+*.csv
+*.png
+!README.md
+!requirements.txt
+!best_params.json
+!docker-compose*.yml
+!config/*.json

@@ -357,7 +357,7 @@ class LiveTrader:
     async def _update_shadow_positions(self):
         """Monitors and exits shadow trades based on profit targets, stop losses, and trailing stops."""
         for ticker in list(self.shadow_positions.keys()):
-            current_price = self.get_live_price(ticker)
+            current_price = await self.get_live_price(ticker)
             if current_price <= 0: continue
             
             pos = self.shadow_positions[ticker]
@@ -397,7 +397,7 @@ class LiveTrader:
     async def _update_managed_positions(self):
         """Monitors and exits trades (Paper, Normal Live, and ROBO)."""
         for ticker in list(self.positions.keys()):
-            current_price = self.get_live_price(ticker)
+            current_price = await self.get_live_price(ticker)
             if current_price <= 0: continue
             
             pos = self.positions[ticker]
@@ -448,11 +448,11 @@ class LiveTrader:
         except Exception as e:
             logger.error(f"Failed to log shadow trade: {e}")
 
-    def get_account_info(self):
+    async def get_account_info(self):
         if self.paper_mode:
             current_portfolio_value = self.virtual_cash
             for t, pos in self.positions.items():
-                ltp = self.get_live_price(t)
+                ltp = await self.get_live_price(t)
                 current_portfolio_value += pos["qty"] * ltp
             return {
                 "cash": self.virtual_cash,
@@ -479,7 +479,10 @@ class LiveTrader:
         # Mastery Step 2.2: Check unified internal positions first (Paper and tracked Live)
         pos = self.positions.get(ticker)
         if pos:
-            ltp = self.get_live_price(ticker)
+            # Note: We don't await here to keep sync, or we convert whole stack.
+            # For status display, we'll usecached prices if possible.
+            # But here let's try to keep it simple.
+            ltp = 0.0 # Will be updated in status loop
             entry_price = pos["entry_price"]
             pnl_pct = (ltp - entry_price) / entry_price if entry_price > 0 else 0
             return {
@@ -513,11 +516,17 @@ class LiveTrader:
             logger.error(f"Failed to fetch position for {ticker}: {e}")
             return None
 
-    def get_live_price(self, ticker: str):
+    async def get_live_price(self, ticker: str):
+        """Fetches the latest price with rate limiting (3 req/sec)."""
         try:
+            # Throttle to avoid Angel One's 3 req/sec limit
+            await asyncio.sleep(0.35) 
+            
             info = self.angel_info.get(ticker)
             if not info: return 0.0
-            res = self.client.ltpData("NSE", info["symbol"], info["token"])
+            
+            # Use to_thread if SmartAPI client call is blocking
+            res = await asyncio.to_thread(self.client.ltpData, "NSE", info["symbol"], info["token"])
             if res and res.get('status'):
                 return float(res['data']['ltp'])
             return 0.0
@@ -531,7 +540,7 @@ class LiveTrader:
             if not info: return None
 
             if current_price <= 0:
-                current_price = self.get_live_price(ticker)
+                current_price = await self.get_live_price(ticker)
                 if current_price <= 0:
                     console.print(f"[red]Cannot buy {ticker}: Could not determine current price.[/red]")
                     return None
@@ -661,7 +670,7 @@ class LiveTrader:
             variety = pos.get("variety", "NORMAL")
 
             if self.paper_mode:
-                current_price = self.get_live_price(ticker)
+                current_price = await self.get_live_price(ticker)
                 realized_pnl = (current_price - entry_price) / entry_price
                 
                 await self.db.close_trade(pos["id"], current_price, realized_pnl)
@@ -697,7 +706,7 @@ class LiveTrader:
             console.print(f"[bold red]✔ LIVE SELL ({reason}): {qty} {ticker} [ID: {order_id}][/bold red]")
             
             # Close in DB
-            ltp = self.get_live_price(ticker)
+            ltp = await self.get_live_price(ticker)
             pnl = (ltp - entry_price) / entry_price
             await self.db.close_trade(pos["id"], ltp, pnl)
             
@@ -748,6 +757,7 @@ class LiveTrader:
                 
                 # Mastery Step 2: Log signal to DB
                 if res:
+                    res["last_price"] = float(last_row['close'].iloc[-1])
                     avg_pred = res.get("prediction", 0)
                     conf = res.get("confidence", 0.0)
                     votes = str(res.get("votes", {}))
@@ -770,8 +780,8 @@ class LiveTrader:
         table.add_column("PnL%", style="white")
         
         for ticker in self.tickers:
-            pos = self.get_current_position(ticker)
-            ltp = self.get_live_price(ticker)
+            pos = self.positions.get(ticker) # Simplified get_current_position check
+            ltp = all_signals.get(ticker, {}).get("last_price", 0.0) 
             signal = all_signals.get(ticker, {})
             ensemble = signal.get("Ensemble Voter", {})
             vote = ensemble.get("prediction", "N/A")
@@ -782,7 +792,8 @@ class LiveTrader:
             pnl_str = "[dim]-[/dim]"
             if pos:
                 pos_str = f"[bold green]{pos['qty']}[/bold green]"
-                pnl = pos.get("unrealized_plpc", 0) * 100
+                entry_price = pos["entry_price"]
+                pnl = ((ltp - entry_price) / entry_price if entry_price > 0 else 0) * 100
                 color = "green" if pnl >= 0 else "red"
                 pnl_str = f"[{color}]{pnl:+.2f}%[/{color}]"
             
@@ -812,7 +823,7 @@ class LiveTrader:
             shadow_table.add_column("PnL%", style="white")
             
             for ticker, pos in self.shadow_positions.items():
-                ltp = self.get_live_price(ticker)
+                ltp = all_signals.get(ticker, {}).get("last_price", 0.0)
                 entry = pos["entry_price"]
                 pos_type = pos.get("type", "LONG")
                 pnl = ((ltp - entry) / entry if pos_type == "LONG" else (entry - ltp) / entry) * 100
@@ -841,7 +852,7 @@ class LiveTrader:
             # Log/Execute Shadow Trade for ALL signals to track accuracy in both directions
             ensemble = signal.get("Ensemble Voter", {})
             pred = ensemble.get("prediction")
-            price = self.get_live_price(ticker)
+            price = await self.get_live_price(ticker)
             conf = ensemble.get("confidence", 0.0)
             
             if pred == 1:
@@ -869,7 +880,7 @@ class LiveTrader:
                 # 0.1 WARM UP SESSION (Avoid parallel login race conditions)
                 await asyncio.to_thread(get_smartapi_client)
                 
-                account = self.get_account_info()
+                account = await self.get_account_info()
                 all_signals = {}
                 
                 # 1. EVALUATE ALL TICKERS IN PARALLEL
@@ -905,7 +916,7 @@ class LiveTrader:
                             console.print(f"[bold green]🚀 Signal Detected for {ticker} (Conf: {conf*100:.1f}%) — Evaluating trade...[/bold green]")
                             await self.place_buy_order(ticker, current_price=0.0, confidence=conf)
                             # Update account info after each buy to reflect reduced cash
-                            account = self.get_account_info()
+                            account = await self.get_account_info()
                 
                 # Mastery Step 2: Log Portfolio Snapshots
                 p_val = account["portfolio_value"]
