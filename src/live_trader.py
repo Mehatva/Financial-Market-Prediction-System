@@ -757,7 +757,7 @@ class LiveTrader:
                 
                 # Mastery Step 2: Log signal to DB
                 if res:
-                    res["last_price"] = float(last_row['close'].iloc[-1])
+                    res["last_price"] = float(last_row['Close'].iloc[-1])
                     avg_pred = res.get("prediction", 0)
                     conf = res.get("confidence", 0.0)
                     votes = str(res.get("votes", {}))
