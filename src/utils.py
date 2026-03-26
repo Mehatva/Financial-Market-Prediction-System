@@ -6,6 +6,8 @@ import logging
 from dotenv import load_dotenv
 from SmartApi import SmartConnect
 
+import threading
+
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -17,39 +19,49 @@ CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data_cache')
 TOKEN_FILE = os.path.join(CACHE_DIR, 'OpenAPIScripMaster.json')
 TOKEN_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 
+_SMART_CLIENT = None
+_API_LOCK = threading.Lock() # Lock for sequential REST calls to avoid rate limits
+
 def get_smartapi_client():
-    """Initializes and authenticates the Angel One SmartAPI client."""
-    api_key = os.getenv("ANGEL_API_KEY")
-    client_code = os.getenv("ANGEL_CLIENT_CODE", os.getenv("ANGEL_CLIENT_ID"))
-    password = os.getenv("ANGEL_PASSWORD", os.getenv("ANGEL_PIN"))
-    totp_secret = os.getenv("ANGEL_TOTP_SECRET")
-
-    if not all([api_key, client_code, password, totp_secret]):
-        logger.error("Missing Angel One credentials in .env file.")
-        return None
-
-    # Initialize SmartConnect
-    smartApi = SmartConnect(api_key=api_key)
+    """Initializes and authenticates the Angel One SmartAPI client (Cached Singleton)."""
+    global _SMART_CLIENT
     
-    try:
-        # Generate TOTP dynamically
-        totp = pyotp.TOTP(totp_secret).now()
-    except Exception as e:
-        logger.error(f"Failed to generate TOTP: {e}")
-        return None
+    with _API_LOCK:
+        # Return cached client if it exists and session is active
+        if _SMART_CLIENT:
+            try:
+                # Simple check to see if session is alive
+                profile = _SMART_CLIENT.getProfile(_SMART_CLIENT.get_refresh_token())
+                if profile.get('status'):
+                    return _SMART_CLIENT
+            except:
+                logger.debug("Cached SmartAPI session expired. Re-authenticating...")
+                _SMART_CLIENT = None
 
-    # Attempt to login
-    try:
-        data = smartApi.generateSession(client_code, password, totp)
-        if data['status']:
-            logger.info(f"Authenticated with Angel One successfully as {client_code}.")
-            return smartApi
-        else:
-            logger.error(f"Login Failed: {data.get('message', 'Unknown Error')}")
+        api_key = os.getenv("ANGEL_API_KEY")
+        client_code = os.getenv("ANGEL_CLIENT_CODE", os.getenv("ANGEL_CLIENT_ID"))
+        password = os.getenv("ANGEL_PASSWORD", os.getenv("ANGEL_PIN"))
+        totp_secret = os.getenv("ANGEL_TOTP_SECRET")
+
+        if not all([api_key, client_code, password, totp_secret]):
+            logger.error("Missing Angel One credentials in .env file.")
             return None
-    except Exception as e:
-        logger.error(f"Angel One Login Exception: {e}")
-        return None
+
+        smartApi = SmartConnect(api_key=api_key)
+        
+        try:
+            totp = pyotp.TOTP(totp_secret).now()
+            data = smartApi.generateSession(client_code, password, totp)
+            if data['status']:
+                logger.info(f"Authenticated with Angel One successfully as {client_code}.")
+                _SMART_CLIENT = smartApi
+                return _SMART_CLIENT
+            else:
+                logger.error(f"Login Failed: {data.get('message', 'Unknown Error')}")
+                return None
+        except Exception as e:
+            logger.error(f"Angel One Login Exception: {e}")
+            return None
 
 def fetch_instrument_tokens():
     """Downloads the latest instrument token list from Angel One."""

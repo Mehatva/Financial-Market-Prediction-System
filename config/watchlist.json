@@ -1,0 +1,21 @@
+{
+    "name": "Mastery Watchlist",
+    "description": "Top 15 high-liquidity and high-volatility NSE stocks for AI trading.",
+    "tickers": [
+        "RELIANCE",
+        "HDFCBANK",
+        "ICICIBANK",
+        "TCS",
+        "INFY",
+        "SBIN",
+        "BAJFINANCE",
+        "ADANIENT",
+        "TATAMOTORS",
+        "TATASTEEL",
+        "BHARTIARTL",
+        "KOTAKBANK",
+        "AXISBANK",
+        "LT",
+        "HCLTECH"
+    ]
+}

@@ -1,0 +1,120 @@
+import os
+import asyncpg
+import logging
+from datetime import datetime
+import json
+
+logger = logging.getLogger(__name__)
+
+class DBManager:
+    def __init__(self):
+        self.host = os.getenv("DB_HOST", "localhost")
+        self.port = os.getenv("DB_PORT", "5432")
+        self.database = os.getenv("DB_NAME", "trading_bot")
+        self.user = os.getenv("DB_USER", "ayman")
+        self.password = os.getenv("DB_PASSWORD", "trading_pass")
+        self.pool = None
+
+    async def connect(self):
+        """Creates an async connection pool to PostgreSQL."""
+        try:
+            self.pool = await asyncpg.create_pool(
+                user=self.user,
+                password=self.password,
+                database=self.database,
+                host=self.host,
+                port=self.port
+            )
+            logger.info("Connected to PostgreSQL successfully.")
+        except Exception as e:
+            logger.error(f"Failed to connect to database: {e}")
+            raise
+
+    async def close(self):
+        """Closes the connection pool."""
+        if self.pool:
+            await self.pool.close()
+
+    async def get_ticker_id(self, symbol: str) -> int:
+        """Retrieves or creates a ticker ID for a given symbol."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT id FROM tickers WHERE symbol = $1", symbol)
+            if row:
+                return row['id']
+            # If not exists, insert it
+            return await conn.fetchval(
+                "INSERT INTO tickers (symbol) VALUES ($1) RETURNING id", symbol
+            )
+
+    async def log_signal(self, symbol: str, prediction: int, confidence: float, voter_split: str = None, meta: dict = None):
+        """Logs an AI signal to the database."""
+        ticker_id = await self.get_ticker_id(symbol)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO signals (time, ticker_id, prediction, confidence, voter_split, metadata)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (time, ticker_id) DO UPDATE 
+                SET prediction = EXCLUDED.prediction, confidence = EXCLUDED.confidence
+                """,
+                datetime.now(), ticker_id, prediction, confidence, voter_split, json.dumps(meta) if meta else None
+            )
+
+    async def save_trade(self, symbol: str, trade_type: str, price: float, qty: int, portfolio_type: str = "PAPER", sl: float = None, tp: float = None):
+        """Logs a new trade entry."""
+        ticker_id = await self.get_ticker_id(symbol)
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                """
+                INSERT INTO trades (ticker_id, type, status, entry_price, qty, portfolio_type, stop_loss, take_profit)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                RETURNING id
+                """,
+                ticker_id, trade_type, 'OPEN', price, qty, portfolio_type, sl, tp
+            )
+
+    async def close_trade(self, trade_id: int, exit_price: float, pnl_perc: float):
+        """Updates a trade record when it is closed."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE trades 
+                SET status = $1, exit_price = $2, exit_time = $3, pnl_perc = $4
+                WHERE id = $5
+                """,
+                'CLOSED', exit_price, datetime.now(), pnl_perc, trade_id
+            )
+
+    async def get_active_trades(self, portfolio_type: str = "PAPER"):
+        """Retrieves all currently open trades."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT t.*, tk.symbol 
+                FROM trades t
+                JOIN tickers tk ON t.ticker_id = tk.id
+                WHERE t.status = 'OPEN' AND t.portfolio_type = $1
+                """,
+                portfolio_type
+            )
+            return rows
+
+    async def log_portfolio_state(self, total_val: float, cash: float, unrealized_pnl: float, portfolio_type: str = "PAPER"):
+        """Logs a snapshot of the portfolio state."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO portfolio_history (time, portfolio_type, total_value, available_cash, unrealized_pnl)
+                VALUES ($1, $2, $3, $4, $5)
+                """,
+                datetime.now(), portfolio_type, total_val, cash, unrealized_pnl
+            )
+
+    async def get_latest_balance(self, portfolio_type: str = "PAPER") -> float:
+        """Retrieves the latest cash balance for a portfolio."""
+        async with self.pool.acquire() as conn:
+            val = await conn.fetchval(
+                "SELECT available_cash FROM portfolio_history WHERE portfolio_type = $1 ORDER BY time DESC LIMIT 1",
+                portfolio_type
+            )
+            return float(val) if val is not None else None

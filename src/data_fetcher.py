@@ -7,7 +7,13 @@ import pytz
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 from SmartApi import SmartConnect
 
-from src.utils import get_smartapi_client, get_token_info
+from src.utils import get_smartapi_client, get_token_info, _API_LOCK
+import time
+
+# Resolve Mac-specific segmentation faults for scientific libraries
+os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
+os.environ['OMP_NUM_THREADS'] = '1'
+os.environ['MKL_NUM_THREADS'] = '1'
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -15,21 +21,27 @@ logger = logging.getLogger(__name__)
 CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data_cache')
 os.makedirs(CACHE_DIR, exist_ok=True)
 
+# Global VADER Analyzer singleton
+_VADER_ANALYZER = None
+
 def fetch_news_sentiment(ticker: str) -> float:
     """Fetches recent news for a ticker using yfinance and calculates average sentiment"""
     logger.info(f"Fetching recent news sentiment for {ticker}...")
+    global _VADER_ANALYZER
     try:
         stock = yf.Ticker(ticker)
         news = stock.news
         if not news:
             return 0.0
             
-        analyzer = SentimentIntensityAnalyzer()
+        if _VADER_ANALYZER is None:
+            _VADER_ANALYZER = SentimentIntensityAnalyzer()
+            
         compound_scores = []
         for item in news:
             title = item.get('title', '')
             if title:
-                score = analyzer.polarity_scores(title)['compound']
+                score = _VADER_ANALYZER.polarity_scores(title)['compound']
                 compound_scores.append(score)
         
         avg_sentiment = sum(compound_scores) / len(compound_scores) if compound_scores else 0.0
@@ -98,7 +110,10 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h") -> 
     
     df_new = pd.DataFrame()
     try:
-        response = client.getCandleData(request_params)
+        with _API_LOCK:
+            response = client.getCandleData(request_params)
+            time.sleep(0.2) # Extra buffer for rate limit safety
+            
         if response and response.get('status') and response.get('data'):
             data = response['data']
             # Data format: [timestamp, open, high, low, close, volume]
@@ -138,7 +153,10 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h") -> 
                 "fromdate": from_date_str,
                 "todate": to_date_str
             }
-            res = client.getCandleData(ctx_params)
+            with _API_LOCK:
+                res = client.getCandleData(ctx_params)
+                time.sleep(0.2)
+                
             if res and res.get('status') and res.get('data'):
                 ctx_df = pd.DataFrame(res['data'], columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
                 ctx_df['Datetime'] = pd.to_datetime(ctx_df['Datetime'], utc=True)

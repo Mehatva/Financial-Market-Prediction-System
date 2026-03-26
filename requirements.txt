@@ -16,3 +16,6 @@ python-dotenv
 pytz
 logzero
 websocket-client
+asyncpg
+psycopg2-binary
+httpx
