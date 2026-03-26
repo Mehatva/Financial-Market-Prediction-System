@@ -610,7 +610,11 @@ class LiveTrader:
                     "tp": tp_abs,
                     "variety": "PAPER"
                 }
-                await telegram_bot.send_trade_alert(ticker, "PAPER BUY", current_price, confidence, "AI SIGNAL")
+                # Fetch meta for reasoning
+                signal = await self.db.get_latest_signal(ticker)
+                meta = signal.get("meta") if signal else {}
+                
+                await telegram_bot.send_trade_alert(ticker, "PAPER BUY", current_price, confidence, "AI SIGNAL", meta=meta)
                 return trade_id
 
             # LIVE MODE: Try Bracket Order (ROBO) first
@@ -645,7 +649,11 @@ class LiveTrader:
                     "order_id": order_id,
                     "variety": "ROBO"
                 }
-                await telegram_bot.send_trade_alert(ticker, "LIVE BUY (BO)", current_price, confidence, "EXCHANGE MANAGED")
+                # Fetch meta for reasoning
+                signal = await self.db.get_latest_signal(ticker)
+                meta = signal.get("meta") if signal else {}
+                
+                await telegram_bot.send_trade_alert(ticker, "LIVE BUY (BO)", current_price, confidence, "EXCHANGE MANAGED", meta=meta)
                 return order_id
             except Exception as e:
                 logger.warning(f"Bracket Order failed for {ticker}: {e}. Falling back to NORMAL order.")
@@ -671,7 +679,11 @@ class LiveTrader:
                     "order_id": order_id,
                     "variety": "NORMAL"
                 }
-                await telegram_bot.send_trade_alert(ticker, "LIVE BUY (NORMAL)", current_price, confidence, "BOT MANAGED SL/TP")
+                # Fetch meta for reasoning
+                signal = await self.db.get_latest_signal(ticker)
+                meta = signal.get("meta") if signal else {}
+                
+                await telegram_bot.send_trade_alert(ticker, "LIVE BUY (NORMAL)", current_price, confidence, "BOT MANAGED SL/TP", meta=meta)
                 return order_id
             
         except Exception as e:
@@ -696,7 +708,7 @@ class LiveTrader:
                 
                 await self.db.close_trade(pos["id"], current_price, realized_pnl)
                 console.print(f"[bold magenta]✔ PAPER SELL ({reason}): {qty} {ticker} @ ~₹{current_price:,.2f} [PnL: {realized_pnl*100:.2f}%][/bold magenta]")
-                await telegram_bot.send_trade_alert(ticker, f"PAPER SELL ({reason})", current_price, realized_pnl)
+                await telegram_bot.send_trade_alert(ticker, f"PAPER SELL ({reason})", current_price, realized_pnl, action="SELL")
                 del self.positions[ticker]
                 return True
 
@@ -938,13 +950,20 @@ class LiveTrader:
                     
                     candidates.sort(key=lambda x: x[1], reverse=True)
                     
+                    # Collect signals for summary
+                    signals_to_report = []
                     for ticker, conf in candidates:
+                        signals_to_report.append({"ticker": ticker, "action": "BUY", "conf": f"{conf*100:.1f}%"})
+                        
                         # Check if we already have a position
-                        if not self.get_current_position(ticker):
+                        if not self.positions.get(ticker):
                             console.print(f"[bold green]🚀 Signal Detected for {ticker} (Conf: {conf*100:.1f}%) — Evaluating trade...[/bold green]")
                             await self.place_buy_order(ticker, current_price=0.0, confidence=conf)
                             # Update account info after each buy to reflect reduced cash
                             account = await self.get_account_info()
+                            
+                    # 3.1 Send Scan Summary
+                    await telegram_bot.send_scan_summary(signals_to_report)
                 
                 # Mastery Step 2: Log Portfolio Snapshots
                 p_val = account["portfolio_value"]

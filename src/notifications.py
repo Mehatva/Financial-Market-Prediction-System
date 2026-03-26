@@ -39,9 +39,9 @@ class TelegramHandler:
             logger.error(f"Failed to send Telegram message: {e}")
             return False
 
-    async def send_trade_alert(self, ticker: str, action: str, price: float, confidence: float, reason: str = None):
-        """Sends a formatted trade entry/exit alert."""
-        emoji = "🚀" if action == "BUY" or action == "LONG" else "📉"
+    async def send_trade_alert(self, ticker: str, action: str, price: float, confidence: float, reason: str = None, meta: dict = None):
+        """Sends a formatted trade entry/exit alert with AI reasoning."""
+        emoji = "🚀" if "BUY" in action or "LONG" in action else "📉"
         if "SELL" in action or "EXIT" in action:
             emoji = "💰"
             
@@ -52,25 +52,45 @@ class TelegramHandler:
             f"<b>Price:</b> ₹{price:.2f}\n"
             f"<b>Confidence:</b> {confidence*100:.1f}%\n"
         )
+        
+        if meta:
+            # Extract key technicals for depth
+            msg += f"<b>Indicators:</b>\n"
+            if 'RSI_14' in meta: msg += f"• RSI: {meta['RSI_14']:.1f}\n"
+            if 'MACD' in meta: msg += f"• MACD: {'POS' if meta['MACD'] > 0 else 'NEG'}\n"
+            if 'Sentiment_Proxy' in meta: msg += f"• Sentiment: {meta['Sentiment_Proxy']:.2f}\n"
+
         if reason:
-            msg += f"<b>Reason:</b> {reason}\n"
+            msg += f"\n<b>Reasoning:</b>\n<i>{reason}</i>\n"
             
-        msg += f"\n<i>Timestamp: {datetime.now().strftime('%H:%M:%S')}</i>"
+        msg += f"\n🕒 <i>Timestamp: {datetime.now().strftime('%H:%M:%S')}</i>"
         return await self.send_message(msg)
 
     async def send_portfolio_summary(self, title: str, cash: float, total_value: float, active_pos: int, daily_pnl: float = 0.0):
         """Sends a formatted portfolio snapshot summary."""
-        pnl_emoji = "📈" if daily_pnl >= 0 else "📉"
+        pnl_emoji = "🔼" if daily_pnl >= 0 else "🔽"
         
         msg = (
             f"📊 <b>{title}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"<b>Total Value:</b> ₹{total_value:,.2f}\n"
-            f"<b>Cash:</b> ₹{cash:,.2f}\n"
-            f"<b>Active Positions:</b> {active_pos}\n"
-            f"{pnl_emoji} <b>Daily P&L:</b> {daily_pnl:+.2f}%\n"
-            f"\n<i>Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}</i>"
+            f"<b>Net Worth:</b> ₹{total_value:,.2f}\n"
+            f"<b>Free Cash:</b> ₹{cash:,.2f}\n"
+            f"<b>Positions:</b> {active_pos}\n"
+            f"<b>Performance:</b> {pnl_emoji} {daily_pnl:+.2f}%\n"
+            f"\n📅 <i>{datetime.now().strftime('%Y-%m-%d %H:%M')}</i>"
         )
+        return await self.send_message(msg)
+
+    async def send_scan_summary(self, signals_found: list):
+        """Sends a summary of multiple stock scans."""
+        if not signals_found:
+            return await self.send_message("🔍 <b>Scan Complete</b>: No strong AI signals detected in this cycle.")
+            
+        msg = "🎯 <b>AI SCAN SIGNALS DETECTED</b>\n━━━━━━━━━━━━━━━━━━━━\n"
+        for sig in signals_found:
+            msg += f"• <code>{sig['ticker']}</code>: <b>{sig['action']}</b> ({sig['conf']})\n"
+            
+        msg += "\n<i>Check logs for full reasoning depth.</i>"
         return await self.send_message(msg)
 
 # Singleton instance
