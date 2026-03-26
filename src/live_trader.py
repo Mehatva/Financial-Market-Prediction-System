@@ -448,6 +448,27 @@ class LiveTrader:
         except Exception as e:
             logger.error(f"Failed to log shadow trade: {e}")
 
+    async def check_system_health(self) -> bool:
+        """Verifies critical system components (DB, API) are all active."""
+        try:
+            # 1. Check Database
+            if not self.db.pool:
+                logger.warning("DB Pool not initialized. Attempting reconnection...")
+                await self.db.connect()
+            
+            # 2. Check SmartAPI Session
+            from src.utils import get_smartapi_client
+            client = get_smartapi_client()
+            if not client:
+                await telegram_bot.send_message("🚨 <b>CRITICAL SYSTEM ALERT</b>: Angel One API Session Lost. Attempting recovery...")
+                return False
+                
+            return True
+        except Exception as e:
+            logger.error(f"Health check failed: {e}")
+            await telegram_bot.send_message(f"⚠️ <b>SYSTEM HEALTH WARNING</b>: Health Monitor Error: {e}")
+            return False
+
     async def get_account_info(self):
         if self.paper_mode:
             current_portfolio_value = self.virtual_cash
@@ -877,6 +898,13 @@ class LiveTrader:
                     await self.db.connect()
                     await self._load_states_from_db()
                 
+                # 0. SYSTEM HEALTH CHECK (Safety First)
+                health_ok = await self.check_system_health()
+                if not health_ok:
+                    logger.error("System health check FAILED. Retrying in 60s...")
+                    await asyncio.sleep(60)
+                    continue
+
                 # 0.1 WARM UP SESSION (Avoid parallel login race conditions)
                 await asyncio.to_thread(get_smartapi_client)
                 
