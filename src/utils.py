@@ -3,6 +3,8 @@ import json
 import requests
 import pyotp
 import logging
+import pytz
+from datetime import datetime
 from dotenv import load_dotenv
 from SmartApi import SmartConnect
 
@@ -21,6 +23,11 @@ TOKEN_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAP
 
 _SMART_CLIENT = None
 _API_LOCK = threading.Lock() # Lock for sequential REST calls to avoid rate limits
+IST = pytz.timezone("Asia/Kolkata")
+
+def get_now_ist():
+    """Returns the current time in Indian Standard Time (IST)."""
+    return datetime.now(IST)
 
 def get_smartapi_client():
     """Initializes and authenticates the Angel One SmartAPI client (Cached Singleton)."""

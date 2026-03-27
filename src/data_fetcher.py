@@ -7,7 +7,7 @@ import pytz
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 from SmartApi import SmartConnect
 
-from src.utils import get_smartapi_client, get_token_info, _API_LOCK
+from src.utils import get_smartapi_client, get_token_info, get_now_ist, _API_LOCK
 import time
 
 # Resolve Mac-specific segmentation faults for scientific libraries
@@ -64,7 +64,7 @@ def _map_interval(interval: str) -> str:
 
 def _parse_period_to_dates(period: str):
     """Map yfinance period like '60d' to fromdate and todate."""
-    now = datetime.now()
+    now = get_now_ist()
     days = 60
     if period.endswith('d'):
         days = int(period.replace('d', ''))

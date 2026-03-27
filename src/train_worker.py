@@ -1,9 +1,13 @@
 import os
 import sys
 import logging
-from data_fetcher import fetch_stock_data, fetch_news_sentiment
-from feature_engineering import add_features
-from models import MarketPredictor
+
+# Support running from root or src
+sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
+
+from src.data_fetcher import fetch_stock_data, fetch_news_sentiment
+from src.feature_engineering import add_features
+from src.models import MarketPredictor
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)

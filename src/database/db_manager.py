@@ -3,6 +3,7 @@ import asyncpg
 import logging
 from datetime import datetime
 import json
+from src.utils import get_now_ist
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +24,7 @@ class DBManager:
                 password=self.password,
                 database=self.database,
                 host=self.host,
-                port=self.port
+                port=int(self.port)
             )
             logger.info("Connected to PostgreSQL successfully.")
         except Exception as e:
@@ -55,9 +56,11 @@ class DBManager:
                 INSERT INTO signals (time, ticker_id, prediction, confidence, voter_split, metadata)
                 VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (time, ticker_id) DO UPDATE 
-                SET prediction = EXCLUDED.prediction, confidence = EXCLUDED.confidence
+                SET prediction = EXCLUDED.prediction, 
+                    confidence = EXCLUDED.confidence,
+                    metadata = EXCLUDED.metadata
                 """,
-                datetime.now(), ticker_id, prediction, confidence, voter_split, json.dumps(meta) if meta else None
+                get_now_ist().replace(tzinfo=None), ticker_id, prediction, confidence, voter_split, json.dumps(meta) if meta else None
             )
 
     async def save_trade(self, symbol: str, trade_type: str, price: float, qty: int, portfolio_type: str = "PAPER", sl: float = None, tp: float = None):
@@ -82,7 +85,7 @@ class DBManager:
                 SET status = $1, exit_price = $2, exit_time = $3, pnl_perc = $4
                 WHERE id = $5
                 """,
-                'CLOSED', exit_price, datetime.now(), pnl_perc, trade_id
+                'CLOSED', exit_price, get_now_ist().replace(tzinfo=None), pnl_perc, trade_id
             )
 
     async def get_active_trades(self, portfolio_type: str = "PAPER"):
@@ -107,7 +110,7 @@ class DBManager:
                 INSERT INTO portfolio_history (time, portfolio_type, total_value, available_cash, unrealized_pnl)
                 VALUES ($1, $2, $3, $4, $5)
                 """,
-                datetime.now(), portfolio_type, total_val, cash, unrealized_pnl
+                get_now_ist().replace(tzinfo=None), portfolio_type, total_val, cash, unrealized_pnl
             )
 
     async def get_latest_balance(self, portfolio_type: str = "PAPER") -> float:

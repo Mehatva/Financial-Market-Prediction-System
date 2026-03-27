@@ -4,6 +4,7 @@ import logging
 import httpx
 from datetime import datetime
 from dotenv import load_dotenv
+from src.utils import get_now_ist
 
 load_dotenv()
 
@@ -69,7 +70,7 @@ class TelegramHandler:
         if reason:
             msg += f"\n<b>Reasoning:</b>\n<i>{reason}</i>\n"
             
-        msg += f"\n🕒 <i>Timestamp: {datetime.now().strftime('%H:%M:%S')}</i>"
+        msg += f"\n🕒 <i>Timestamp: {get_now_ist().strftime('%H:%M:%S')}</i>"
         return await self.send_message(msg)
 
     async def send_portfolio_summary(self, title: str, cash: float, total_value: float, active_pos: int, daily_pnl: float = 0.0):
@@ -83,19 +84,22 @@ class TelegramHandler:
             f"<b>Free Cash:</b> Rs.{cash:,.2f}\n"
             f"<b>Positions:</b> {active_pos}\n"
             f"<b>Performance:</b> {pnl_emoji} {daily_pnl:+.2f}%\n"
-            f"\n📅 <i>{datetime.now().strftime('%Y-%m-%d %H:%M')}</i>"
+            f"\n📅 <i>{get_now_ist().strftime('%Y-%m-%d %H:%M')}</i>"
         )
         return await self.send_message(msg)
 
-    async def send_scan_summary(self, signals_found: list):
-        """Sends a summary of multiple stock scans."""
+    async def send_scan_summary(self, signals_found: list, suppress_empty: bool = True):
+        """Sends a summary of multiple stock scans. If suppress_empty is True, only sends if signals exist."""
         if not signals_found:
+            if suppress_empty:
+                return True
             return await self.send_message("🔍 <b>Scan Complete</b>: No strong AI signals detected in this cycle.")
             
         msg = "🎯 <b>AI SCAN SIGNALS DETECTED</b>\n--------------------\n"
         for sig in signals_found:
             msg += f"• <code>{sig['ticker']}</code>: <b>{sig['action']}</b> ({sig['conf']})\n"
             
+        msg += f"\n🕒 <i>Scan Time: {get_now_ist().strftime('%H:%M:%S')}</i>"
         msg += "\n<i>Check logs for full reasoning depth.</i>"
         return await self.send_message(msg)
 

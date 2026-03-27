@@ -38,7 +38,7 @@ from src.feature_engineering import add_features
 from src.models import MarketPredictor
 from src.database.db_manager import DBManager
 from src.notifications import telegram_bot
-from src.utils import get_smartapi_client, get_token_info
+from src.utils import get_smartapi_client, get_token_info, get_now_ist
 
 load_dotenv()
 
@@ -63,7 +63,7 @@ MARKET_CLOSE_HOUR = 15
 MARKET_CLOSE_MIN  = 30
 
 def is_market_open() -> bool:
-    now_et = datetime.now(ET_TZ)
+    now_et = get_now_ist()
     if now_et.weekday() >= 5:
         return False
     market_open  = now_et.replace(hour=MARKET_OPEN_HOUR,  minute=MARKET_OPEN_MIN,  second=0, microsecond=0)
@@ -71,7 +71,7 @@ def is_market_open() -> bool:
     return market_open <= now_et < market_close
 
 def seconds_until_next_open() -> int:
-    now_et = datetime.now(ET_TZ)
+    now_et = get_now_ist()
     days_ahead = 0
     candidate = now_et
     while True:
@@ -177,8 +177,8 @@ class LiveTrader:
         scaler_path = os.path.join(self.models_dir, "scaler.pkl")
         if os.path.exists(scaler_path):
             mtime = os.path.getmtime(scaler_path)
-            last_train = datetime.fromtimestamp(mtime)
-            age_days = (datetime.now() - last_train).days
+            last_train = datetime.fromtimestamp(mtime, tz=ET_TZ)
+            age_days = (get_now_ist() - last_train).days
             if age_days >= 7:
                 logger.info(f"Models are {age_days} days old. Forcing weekly retrain...")
                 self._models_loaded = False
@@ -206,7 +206,7 @@ class LiveTrader:
             state = {
                 "virtual_cash": self.virtual_cash,
                 "positions": self.positions,
-                "last_checked": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
+                "last_checked": get_now_ist().strftime("%Y-%m-%d %H:%M:%S %Z")
             }
             with open(self.state_file, "w") as f:
                 json.dump(state, f, indent=4)
@@ -221,7 +221,7 @@ class LiveTrader:
                 if not file_exists:
                     writer.writerow(["Timestamp", "Ticker", "Action", "Price", "Quantity", "Reason", "Confidence", "Realized_PnL"])
                 
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                timestamp = get_now_ist().strftime("%Y-%m-%d %H:%M:%S")
                 writer.writerow([timestamp, ticker, action, f"{price:.2f}", qty, reason, f"{confidence:.2f}", f"{pnl:.2f}"])
         except Exception as e:
             logger.error(f"Failed to log paper trade: {e}")
@@ -241,7 +241,7 @@ class LiveTrader:
             state = {
                 "shadow_cash": self.shadow_cash,
                 "shadow_positions": self.shadow_positions,
-                "last_updated": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S IST")
+                "last_updated": get_now_ist().strftime("%Y-%m-%d %H:%M:%S %Z")
             }
             with open(self.shadow_state_file, "w") as f:
                 json.dump(state, f, indent=4)
@@ -308,7 +308,7 @@ class LiveTrader:
             "qty": qty,
             "entry_price": price,
             "best_price": price,
-            "entry_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "entry_time": get_now_ist().strftime("%Y-%m-%d %H:%M:%S"),
             "confidence": confidence
         }
         console.print(f"[bold cyan]👻 SHADOW BUY [LONG] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold cyan]")
@@ -435,7 +435,7 @@ class LiveTrader:
                 if not file_exists:
                     writer.writerow(["Timestamp", "Ticker", "Prediction", "Confidence", "Is_Confident", "Vote_Split"])
                 
-                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                timestamp = get_now_ist().strftime("%Y-%m-%d %H:%M:%S")
                 ensemble = signal_data.get("Ensemble Voter", {})
                 writer.writerow([
                     timestamp, 
@@ -804,7 +804,7 @@ class LiveTrader:
     
     def _print_status(self, all_signals: dict, account: dict):
         mode_prefix = "[PORTFOLIO] " if self.paper_mode else ""
-        table = Table(title=f"[bold]{mode_prefix}Live Portfolio Status[/bold] | {datetime.now(ET_TZ).strftime('%H:%M:%S')}")
+        table = Table(title=f"[bold]{mode_prefix}Live Portfolio Status[/bold] | {get_now_ist().strftime('%H:%M:%S')}")
         table.add_column("Ticker", style="cyan")
         table.add_column("Position", style="white")
         table.add_column("Price", style="white")
@@ -945,19 +945,30 @@ class LiveTrader:
                     candidates = []
                     for t, sig in all_signals.items():
                         ensemble = sig.get("Ensemble Voter", {})
-                        if ensemble.get("prediction") == 1 and ensemble.get("is_confident"):
-                            candidates.append((t, ensemble.get("confidence", 0.0)))
+                        if ensemble.get("is_confident"):
+                            pred = ensemble.get("prediction")
+                            conf = ensemble.get("confidence", 0.0)
+                            candidates.append({
+                                "ticker": t,
+                                "prediction": pred,
+                                "confidence": conf
+                            })
                     
-                    candidates.sort(key=lambda x: x[1], reverse=True)
+                    candidates.sort(key=lambda x: x["confidence"], reverse=True)
                     
                     # Collect signals for summary
                     signals_to_report = []
-                    for ticker, conf in candidates:
-                        signals_to_report.append({"ticker": ticker, "action": "BUY", "conf": f"{conf*100:.1f}%"})
+                    for entry in candidates:
+                        ticker = entry["ticker"]
+                        conf = entry["confidence"]
+                        pred = entry["prediction"]
+                        action_str = "BUY" if pred == 1 else "SELL"
                         
-                        # Check if we already have a position
-                        if not self.positions.get(ticker):
-                            console.print(f"[bold green]🚀 Signal Detected for {ticker} (Conf: {conf*100:.1f}%) — Evaluating trade...[/bold green]")
+                        signals_to_report.append({"ticker": ticker, "action": action_str, "conf": f"{conf*100:.1f}%"})
+                        
+                        # Only execute BUY orders for now (as per current strategy)
+                        if pred == 1 and not self.positions.get(ticker):
+                            console.print(f"[bold green]🚀 BUY Signal Detected for {ticker} (Conf: {conf*100:.1f}%) — Evaluating trade...[/bold green]")
                             await self.place_buy_order(ticker, current_price=0.0, confidence=conf)
                             # Update account info after each buy to reflect reduced cash
                             account = await self.get_account_info()

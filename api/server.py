@@ -97,7 +97,7 @@ def get_prediction(req: PredictionRequest):
         # Convert timestamp to int/string format suitable for JSON
         chart_df = df[[time_col, 'Open', 'High', 'Low', 'Close', 'Volume']].tail(100).copy()
         # Lightweight charts expects time as unix timestamp (seconds) or string 'YYYY-MM-DD'
-        chart_df['time'] = chart_df[time_col].astype(int) // 10**9 
+        chart_df['time'] = chart_df[time_col].view('int64') // 10**9 
         chart_df.rename(columns={'Open': 'open', 'High': 'high', 'Low': 'low', 'Close': 'close', 'Volume': 'value'}, inplace=True)
         recent_candles = chart_df[['time', 'open', 'high', 'low', 'close', 'value']].to_dict(orient='records')
         
