@@ -2,8 +2,6 @@ pandas
 scikit-learn
 yfinance
 numpy
---index-url https://download.pytorch.org/whl/cpu
-torch
 optuna
 vaderSentiment
 beautifulsoup4

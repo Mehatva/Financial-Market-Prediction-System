@@ -21,7 +21,10 @@ WORKDIR /app
 # Copy the requirements file into the container at /app
 COPY requirements.txt .
 
-# Install any needed packages specified in requirements.txt
+# Install CPU-only torch first to save space (Avoids 4GB+ CUDA binaries)
+RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+
+# Install the rest of the packages
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy the rest of the application code
