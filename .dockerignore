@@ -1,0 +1,16 @@
+venv/
+postgres_data/
+__pycache__/
+*.pyc
+.DS_Store
+.env*
+logs/
+api/server.log
+*.png
+*.csv
+.git/
+src/data_cache/OpenAPIScripMaster.json
+models/
+src/saved_models/*.pt
+src/saved_models/*.pkl
+/tmp/
