@@ -342,11 +342,11 @@ class LiveTrader:
         
         if pos_type == "LONG":
             proceeds = qty * price
-            pnl = (price - pos["entry_price"]) / pos["entry_price"]
+            pnl = (price - pos["entry_price"]) / pos["entry_price"] if pos["entry_price"] > 0 else 0.0
             self.shadow_cash += proceeds
         else:
             cost = qty * price
-            pnl = (pos["entry_price"] - price) / pos["entry_price"]
+            pnl = (pos["entry_price"] - price) / pos["entry_price"] if pos["entry_price"] > 0 else 0.0
             self.shadow_cash -= cost
             
         await self.db.close_trade(pos["id"], price, pnl)
@@ -378,12 +378,12 @@ class LiveTrader:
                     best_price = current_price
             
             # 2. Calculate Returns
-            pnl_pct = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
-            best_pnl_pct = (best_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - best_price) / entry_price
+            pnl_pct = (current_price - entry_price) / entry_price if entry_price > 0 and pos_type == "LONG" else (entry_price - current_price) / entry_price if entry_price > 0 else 0.0
+            best_pnl_pct = (best_price - entry_price) / entry_price if entry_price > 0 and pos_type == "LONG" else (entry_price - best_price) / entry_price if entry_price > 0 else 0.0
             
             # 3. Check Trailing Stop
             if best_pnl_pct >= TRAILING_STOP_ACTIVATION_PCT:
-                callback_pct = (best_price - current_price) / best_price if pos_type == "LONG" else (current_price - best_price) / best_price
+                callback_pct = (best_price - current_price) / best_price if best_price > 0 and pos_type == "LONG" else (current_price - best_price) / best_price if best_price > 0 else 0.0
                 if callback_pct >= TRAILING_STOP_CALLBACK_PCT:
                     await self._execute_shadow_sell(ticker, current_price, reason="TRAILING STOP")
                     continue
@@ -408,7 +408,7 @@ class LiveTrader:
             sl = pos.get("sl", entry_price * (1 - STOP_LOSS_PCT))
             tp = pos.get("tp", entry_price * (1 + PROFIT_TARGET_PCT))
             
-            pnl_pct = (current_price - entry_price) / entry_price
+            pnl_pct = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
             
             if variety == "ROBO":
                 # Exchange manages ROBO. We only check if it's LIKELY closed
@@ -704,7 +704,7 @@ class LiveTrader:
 
             if self.paper_mode:
                 current_price = await self.get_live_price(ticker)
-                realized_pnl = (current_price - entry_price) / entry_price
+                realized_pnl = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
                 
                 await self.db.close_trade(pos["id"], current_price, realized_pnl)
                 console.print(f"[bold magenta]✔ PAPER SELL ({reason}): {qty} {ticker} @ ~₹{current_price:,.2f} [PnL: {realized_pnl*100:.2f}%][/bold magenta]")
@@ -740,7 +740,7 @@ class LiveTrader:
             
             # Close in DB
             ltp = await self.get_live_price(ticker)
-            pnl = (ltp - entry_price) / entry_price
+            pnl = (ltp - entry_price) / entry_price if entry_price > 0 else 0.0
             await self.db.close_trade(pos["id"], ltp, pnl)
             
             await telegram_bot.send_trade_alert(ticker, f"LIVE SELL ({reason})", ltp, pnl)
@@ -859,7 +859,7 @@ class LiveTrader:
                 ltp = all_signals.get(ticker, {}).get("last_price", 0.0)
                 entry = pos["entry_price"]
                 pos_type = pos.get("type", "LONG")
-                pnl = ((ltp - entry) / entry if pos_type == "LONG" else (entry - ltp) / entry) * 100
+                pnl = ((ltp - entry) / entry if entry > 0 and pos_type == "LONG" else (entry - ltp) / entry if entry > 0 else 0.0) * 100
                 color = "green" if pnl >= 0 else "red"
                 
                 shadow_table.add_row(
