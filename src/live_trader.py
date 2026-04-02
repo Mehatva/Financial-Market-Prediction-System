@@ -42,9 +42,23 @@ from src.utils import get_smartapi_client, get_token_info, get_now_ist
 
 load_dotenv()
 
+import logging.handlers
+import signal
+
 console = Console()
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+# Setup Rotating Log Handler (5MB per file, 3 backups)
+log_file = "bot.log"
+handler = logging.handlers.RotatingFileHandler(log_file, maxBytes=5*1024*1024, backupCount=3)
+formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+handler.setFormatter(formatter)
+
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+logger.addHandler(handler)
+# Also add stream handler for console visibility
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(formatter)
+logger.addHandler(console_handler)
 
 DEFAULT_CHECK_INTERVAL_SECONDS = 900  # 15 minutes
 POSITION_PCT = 0.95
@@ -62,9 +76,12 @@ MARKET_OPEN_MIN   = 15
 MARKET_CLOSE_HOUR = 15
 MARKET_CLOSE_MIN  = 30
 
+from src.utils import is_market_holiday
+
 def is_market_open() -> bool:
     now_et = get_now_ist()
-    if now_et.weekday() >= 5:
+    # Check weekends and NSE holidays
+    if now_et.weekday() >= 5 or is_market_holiday():
         return False
     market_open  = now_et.replace(hour=MARKET_OPEN_HOUR,  minute=MARKET_OPEN_MIN,  second=0, microsecond=0)
     market_close = now_et.replace(hour=MARKET_CLOSE_HOUR, minute=MARKET_CLOSE_MIN, second=0, microsecond=0)

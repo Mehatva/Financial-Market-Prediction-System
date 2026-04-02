@@ -22,7 +22,8 @@ TOKEN_FILE = os.path.join(CACHE_DIR, 'OpenAPIScripMaster.json')
 TOKEN_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 _SMART_CLIENT = None
-_API_LOCK = threading.Lock() # Lock for sequential REST calls to avoid rate limits
+_API_LOCK = threading.Lock() 
+_TOKEN_CACHE = None # Memory cache for 15MB instrument master
 IST = pytz.timezone("Asia/Kolkata")
 
 def get_now_ist():
@@ -94,26 +95,33 @@ def get_token_info(symbol: str, exchange: str = "NSE") -> str:
     Returns the token string for a given symbol and exchange.
     Example: get_token_info("RELIANCE", "NSE") -> "2885"
     """
-    # Most NSE equity symbols end in -EQ in Angel One's master list
+    global _TOKEN_CACHE
+
+    if not _TOKEN_CACHE:
+        if not os.path.exists(TOKEN_FILE):
+            fetch_instrument_tokens()
+        
+        try:
+            with open(TOKEN_FILE, 'r') as f:
+                _TOKEN_CACHE = json.load(f)
+            logger.info(f"Loaded {len(_TOKEN_CACHE)} instruments into memory cache.")
+        except Exception as e:
+            logger.error(f"Error loading token cache: {e}")
+            return None
+
+    # Use EQ suffix for NSE stocks to avoid index confusion
     if exchange == "NSE" and "-EQ" not in symbol and not symbol.endswith("NIFTY"):
         search_symbol = f"{symbol}-EQ"
     else:
         search_symbol = symbol
-
-    if not os.path.exists(TOKEN_FILE):
-        fetch_instrument_tokens()
-
-    try:
-        with open(TOKEN_FILE, 'r') as f:
-            tokens = json.load(f)
             
         # First pass: try with EQ suffix
-        for item in tokens:
+        for item in _TOKEN_CACHE:
             if item.get('exch_seg') == exchange and item.get('symbol') == search_symbol:
                 return item.get('token')
                 
         # Second pass: Exact match if EQ trick failed
-        for item in tokens:
+        for item in _TOKEN_CACHE:
             if item.get('exch_seg') == exchange and item.get('symbol') == symbol:
                 return item.get('token')
                 
@@ -122,6 +130,14 @@ def get_token_info(symbol: str, exchange: str = "NSE") -> str:
     except Exception as e:
         logger.error(f"Error reading token file: {e}")
         return None
+
+def is_market_holiday():
+    """Detects NSE holidays. Currently returns False; can be expanded with a holiday list."""
+    # Simple check for Sat/Sun
+    now = get_now_ist()
+    if now.weekday() >= 5: # 5=Sat, 6=Sun
+        return True
+    return False # Add custom holiday dates here if needed
 
 if __name__ == "__main__":
     # Test script functionalities

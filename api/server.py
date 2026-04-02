@@ -15,9 +15,21 @@ from data_fetcher import fetch_stock_data, fetch_news_sentiment
 from feature_engineering import add_features
 from models import MarketPredictor
 
-# Setup logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+import logging.handlers
+
+# Setup Rotating Log Handler (5MB per file, 3 backups)
+log_file = "server.log"
+handler = logging.handlers.RotatingFileHandler(log_file, maxBytes=5*1024*1024, backupCount=3)
+formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+handler.setFormatter(formatter)
+
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+logger.addHandler(handler)
+# Also add stream handler for console visibility
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(formatter)
+logger.addHandler(console_handler)
 
 app = FastAPI(title="Financial Market Prediction API")
 
