@@ -7,7 +7,7 @@ services:
     restart: always
     environment:
       - POSTGRES_USER=ayman
-      - POSTGRES_PASSWORD=your_secure_password_here
+      - POSTGRES_PASSWORD=${DB_PASSWORD:-trading_pass}
       - POSTGRES_DB=trading_bot
     volumes:
       - pgdata_prod:/var/lib/postgresql/data
@@ -21,7 +21,7 @@ services:
     depends_on:
       - db
     environment:
-      - DB_URL=postgresql://ayman:your_secure_password_here@db:5432/trading_bot
+      - DB_URL=postgresql://ayman:${DB_PASSWORD:-trading_pass}@db:5432/trading_bot
       # Pass through Angel One Credentials (Mapping to .env)
       - ANGEL_API_KEY=${ANGEL_API_KEY}
       - ANGEL_CLIENT_ID=${ANGEL_CLIENT_ID}

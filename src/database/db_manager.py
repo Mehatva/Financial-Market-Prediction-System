@@ -27,6 +27,7 @@ class DBManager:
                 port=int(self.port)
             )
             logger.info("Connected to PostgreSQL successfully.")
+            await self.ensure_tables_exist()
         except Exception as e:
             logger.error(f"Failed to connect to database: {e}")
             raise
@@ -35,6 +36,28 @@ class DBManager:
         """Closes the connection pool."""
         if self.pool:
             await self.pool.close()
+
+    async def ensure_tables_exist(self):
+        """Checks if tables exist and runs init_db.sql if necessary."""
+        async with self.pool.acquire() as conn:
+            # Check if 'tickers' table exists
+            table_exists = await conn.fetchval(
+                "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'tickers')"
+            )
+            if not table_exists:
+                logger.info("Database tables not found. Initializing from init_db.sql...")
+                try:
+                    # Find init_db.sql relative to this file
+                    base_dir = os.path.dirname(os.path.abspath(__file__))
+                    sql_path = os.path.join(base_dir, "init_db.sql")
+                    with open(sql_path, "r") as f:
+                        sql = f.read()
+                    await conn.execute(sql)
+                    logger.info("Database initialized successfully.")
+                except Exception as e:
+                    logger.error(f"Failed to initialize database: {e}")
+            else:
+                logger.debug("Database tables already exist.")
 
     async def get_ticker_id(self, symbol: str) -> int:
         """Retrieves or creates a ticker ID for a given symbol."""

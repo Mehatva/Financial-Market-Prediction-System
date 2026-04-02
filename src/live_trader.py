@@ -1024,12 +1024,16 @@ class LiveTrader:
                         
                         signals_to_report.append({"ticker": ticker, "action": action_str, "conf": f"{conf*100:.1f}%"})
                         
-                        # Only execute BUY orders for now (as per current strategy)
+                        # Signal Deduplication: Only execute BUY orders if NOT already in position
                         if pred == 1 and not self.positions.get(ticker):
+                            # Pass the scan price directly to avoid a redundant API call and slippage
+                            ltp_from_scan = all_signals.get(ticker, {}).get("last_price", 0.0)
                             console.print(f"[bold green]🚀 BUY Signal Detected for {ticker} (Conf: {conf*100:.1f}%) — Evaluating trade...[/bold green]")
-                            await self.place_buy_order(ticker, current_price=0.0, confidence=conf)
+                            await self.place_buy_order(ticker, current_price=ltp_from_scan, confidence=conf)
                             # Update account info after each buy to reflect reduced cash
                             account = await self.get_account_info()
+                        elif pred == 1 and self.positions.get(ticker):
+                            console.print(f"[dim]ℹ Skipping BUY for {ticker}: Already in position.[/dim]")
                             
                     # 3.1 Send Scan Summary
                     await telegram_bot.send_scan_summary(signals_to_report)
