@@ -48,7 +48,6 @@ def get_smartapi_client():
         
         # ... logic for new authentication ...
         api_key = os.getenv("ANGEL_API_KEY")
-        # Support both CLIENT_CODE and CLIENT_ID for better config compatibility
         client_code = os.getenv("ANGEL_CLIENT_ID", os.getenv("ANGEL_CLIENT_CODE"))
         password = os.getenv("ANGEL_PIN", os.getenv("ANGEL_PASSWORD"))
         totp_seed = os.getenv("ANGEL_TOTP_SECRET")
@@ -97,25 +96,19 @@ def get_token_info(symbol: str, exchange: str = "NSE") -> str:
     """
     global _TOKEN_CACHE
 
-    if not _TOKEN_CACHE:
-        if not os.path.exists(TOKEN_FILE):
-            fetch_instrument_tokens()
-        
-        try:
+    try:
+        if not _TOKEN_CACHE:
+            if not os.path.exists(TOKEN_FILE):
+                fetch_instrument_tokens()
+            
             with open(TOKEN_FILE, 'r') as f:
                 _TOKEN_CACHE = json.load(f)
             logger.info(f"Loaded {len(_TOKEN_CACHE)} instruments into memory cache.")
-        except Exception as e:
-            logger.error(f"Error loading token cache: {e}")
-            return None
 
-    # Use EQ suffix for NSE stocks to avoid index confusion
-    if exchange == "NSE" and "-EQ" not in symbol and not symbol.endswith("NIFTY"):
-        search_symbol = f"{symbol}-EQ"
-    else:
-        search_symbol = symbol
-            
-        # First pass: try with EQ suffix
+        # Use EQ suffix for NSE stocks to avoid index confusion
+        search_symbol = f"{symbol}-EQ" if (exchange == "NSE" and "-EQ" not in symbol and not symbol.endswith("NIFTY")) else symbol
+                
+        # First pass: try with search_symbol
         for item in _TOKEN_CACHE:
             if item.get('exch_seg') == exchange and item.get('symbol') == search_symbol:
                 return item.get('token')
@@ -124,11 +117,11 @@ def get_token_info(symbol: str, exchange: str = "NSE") -> str:
         for item in _TOKEN_CACHE:
             if item.get('exch_seg') == exchange and item.get('symbol') == symbol:
                 return item.get('token')
-                
+                    
         logger.warning(f"Could not find token for {symbol} on {exchange}.")
         return None
     except Exception as e:
-        logger.error(f"Error reading token file: {e}")
+        logger.error(f"Error fetching token info: {e}")
         return None
 
 def is_market_holiday():
