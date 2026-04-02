@@ -37,37 +37,43 @@ def get_smartapi_client():
         # Return cached client if it exists and session is active
         if _SMART_CLIENT:
             try:
-                # Simple check to see if session is alive
-                profile = _SMART_CLIENT.getProfile(_SMART_CLIENT.get_refresh_token())
-                if profile.get('status'):
+                # Optimized check: If we have an active refresh token, try a lightweight profile call
+                profile = _SMART_CLIENT.getProfile(_SMART_CLIENT.refresh_token)
+                if profile and profile.get('status') is True:
                     return _SMART_CLIENT
-            except:
-                logger.debug("Cached SmartAPI session expired. Re-authenticating...")
+            except Exception as e:
+                logger.warning(f"Cached SmartAPI session invalid ({e}). Resetting...")
                 _SMART_CLIENT = None
-
+        
+        # ... logic for new authentication ...
         api_key = os.getenv("ANGEL_API_KEY")
-        client_code = os.getenv("ANGEL_CLIENT_CODE", os.getenv("ANGEL_CLIENT_ID"))
-        password = os.getenv("ANGEL_PASSWORD", os.getenv("ANGEL_PIN"))
-        totp_secret = os.getenv("ANGEL_TOTP_SECRET")
+        # Support both CLIENT_CODE and CLIENT_ID for better config compatibility
+        client_code = os.getenv("ANGEL_CLIENT_ID", os.getenv("ANGEL_CLIENT_CODE"))
+        password = os.getenv("ANGEL_PIN", os.getenv("ANGEL_PASSWORD"))
+        totp_seed = os.getenv("ANGEL_TOTP_SECRET")
 
-        if not all([api_key, client_code, password, totp_secret]):
-            logger.error("Missing Angel One credentials in .env file.")
+        if not all([api_key, client_code, password, totp_seed]):
+            logger.error("🚫 Missing Angel One credentials in .env. Cannot self-heal.")
             return None
 
+        # Create new connection
         smartApi = SmartConnect(api_key=api_key)
         
         try:
-            totp = pyotp.TOTP(totp_secret).now()
-            data = smartApi.generateSession(client_code, password, totp)
-            if data['status']:
-                logger.info(f"Authenticated with Angel One successfully as {client_code}.")
+            # Generate TOTP dynamically for fresh session
+            totp = pyotp.TOTP(totp_seed).now()
+            res = smartApi.generateSession(client_code, password, totp)
+            
+            if res and res.get('status'):
+                logger.info(f"✅ Self-Heal: Successfully re-authenticated as {client_code}")
                 _SMART_CLIENT = smartApi
                 return _SMART_CLIENT
             else:
-                logger.error(f"Login Failed: {data.get('message', 'Unknown Error')}")
+                err_msg = res.get('message', 'Unknown credentials failure')
+                logger.error(f"❌ Autoscale Login Failed: {err_msg}")
                 return None
         except Exception as e:
-            logger.error(f"Angel One Login Exception: {e}")
+            logger.error(f"💥 Angel One Authentication Exception: {e}")
             return None
 
 def fetch_instrument_tokens():

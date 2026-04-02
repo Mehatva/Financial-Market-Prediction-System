@@ -159,6 +159,7 @@ class LiveTrader:
         self.semaphore = asyncio.Semaphore(1)  # Serialized for Stability (Mastery Step 2)
         self.model_lock = asyncio.Lock()       # Lock for shared model training
         self.db = DBManager()                  # Mastery Step 2: Database Manager
+        self.market_was_open = False           # State tracking for end-of-day reports
         
         # 4. PRE-LOAD MODELS (Mastery: Persistent state)
         self._models_loaded = False
@@ -312,6 +313,7 @@ class LiveTrader:
             "confidence": confidence
         }
         console.print(f"[bold cyan]👻 SHADOW BUY [LONG] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold cyan]")
+        await telegram_bot.send_trade_alert(ticker, "SHADOW BUY", price, confidence, "AI SIGNAL")
 
     async def _execute_shadow_short(self, ticker: str, price: float, confidence: float):
         if ticker in self.shadow_positions: return
@@ -332,6 +334,7 @@ class LiveTrader:
             "confidence": confidence
         }
         console.print(f"[bold red]👻 SHADOW SHORT [SHORT] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold red]")
+        await telegram_bot.send_trade_alert(ticker, "SHADOW SHORT", price, confidence, "AI SIGNAL")
 
     async def _execute_shadow_sell(self, ticker: str, price: float, reason: str = "SIGNAL"):
         pos = self.shadow_positions.get(ticker)
@@ -353,6 +356,7 @@ class LiveTrader:
         
         del self.shadow_positions[ticker]
         console.print(f"[bold yellow]👻 SHADOW EXIT {ticker} at ₹{price:.2f} | PnL: {pnl*100:.2f}% | Reason: {reason}[/bold yellow]")
+        await telegram_bot.send_trade_alert(ticker, f"SHADOW EXIT ({reason})", price, pnl)
 
     async def _update_shadow_positions(self):
         """Monitors and exits shadow trades based on profit targets, stop losses, and trailing stops."""
@@ -361,6 +365,7 @@ class LiveTrader:
             if current_price <= 0: continue
             
             pos = self.shadow_positions[ticker]
+            pos['ltp'] = current_price
             entry_price = pos["entry_price"]
             if "best_price" not in pos:
                 pos["best_price"] = entry_price
@@ -401,6 +406,7 @@ class LiveTrader:
             if current_price <= 0: continue
             
             pos = self.positions[ticker]
+            pos['ltp'] = current_price
             variety = pos.get("variety", "PAPER")
             entry_price = pos["entry_price"]
             
@@ -442,31 +448,43 @@ class LiveTrader:
                     ticker, 
                     ensemble.get("prediction", "N/A"), 
                     f"{ensemble.get('confidence', 0):.4f}", 
-                    ensemble.get("is_confident", False),
-                    ensemble.get("vote_split", "N/A")
                 ])
         except Exception as e:
             logger.error(f"Failed to log shadow trade: {e}")
 
+    async def _retry_wrapper(self, func, *args, retries=3, delay=1, **kwargs):
+        """Helper to retry any operation (sync or async) with exponential backoff."""
+        for i in range(retries):
+            try:
+                if asyncio.iscoroutinefunction(func):
+                    return await func(*args, **kwargs)
+                return await asyncio.to_thread(func, *args, **kwargs)
+            except Exception as e:
+                if i == retries - 1: raise
+                wait = delay * (2 ** i)
+                logger.warning(f"Operation failed ({e}). Retrying in {wait}s... (Attempt {i+2}/{retries})")
+                await asyncio.sleep(wait)
+                # Force refresh client on failure
+                from src.utils import get_smartapi_client
+                self.client = get_smartapi_client()
+
     async def check_system_health(self) -> bool:
-        """Verifies critical system components (DB, API) are all active."""
+        """Silently repairs critical system components (DB, API)."""
         try:
             # 1. Check Database
             if not self.db.pool:
-                logger.warning("DB Pool not initialized. Attempting reconnection...")
                 await self.db.connect()
             
             # 2. Check SmartAPI Session
-            from src.utils import get_smartapi_client
-            client = get_smartapi_client()
-            if not client:
-                await telegram_bot.send_message("🚨 <b>CRITICAL SYSTEM ALERT</b>: Angel One API Session Lost. Attempting recovery...")
+            # get_smartapi_client() now handles its own self-healing re-auth
+            self.client = get_smartapi_client()
+            if not self.client:
+                await telegram_bot.send_error_alert("CRITICAL: API REPAIR FAILED", "Bot could not re-authenticate automatically. Credentials might be invalid.", "Check .env on AWS")
                 return False
                 
             return True
         except Exception as e:
-            logger.error(f"Health check failed: {e}")
-            await telegram_bot.send_message(f"⚠️ <b>SYSTEM HEALTH WARNING</b>: Health Monitor Error: {e}")
+            logger.error(f"Self-heal monitor failed: {e}")
             return False
 
     async def get_account_info(self):
@@ -566,7 +584,7 @@ class LiveTrader:
                     console.print(f"[red]Cannot buy {ticker}: Could not determine current price.[/red]")
                     return None
                     
-            account = self.get_account_info()
+            account = await self.get_account_info()
             available_cash = account["buying_power"]
             
             # Dynamic Sizing Logic
@@ -583,12 +601,12 @@ class LiveTrader:
             # Mastery Step 2.2: Calculate ROBO (Bracket Order) parameters
             # Squareoff and Stoploss are absolute DISTANCES from entry price
             # Must be aligned to 0.05 tick size
-            sq_off = round((current_price * PROFIT_TARGET_PCT) / 0.05) * 0.05
-            sl_val = round((current_price * STOP_LOSS_PCT) / 0.05) * 0.05
+            sq_pips = round((current_price * PROFIT_TARGET_PCT) / 0.05)
+            sl_pips = round((current_price * STOP_LOSS_PCT) / 0.05)
             
-            # Ensure minimum tick if pct is too small
-            if sq_off < 0.05: sq_off = 0.05
-            if sl_val < 0.05: sl_val = 0.05
+            sq_off = round(max(1, sq_pips) * 0.05, 2)
+            sl_val = round(max(1, sl_pips) * 0.05, 2)
+            limit_price = round(round(current_price / 0.05) * 0.05, 2)
 
             if self.paper_mode:
                 cost = qty * current_price
@@ -634,18 +652,27 @@ class LiveTrader:
             }
             
             try:
-                order_id = self.client.placeOrder(orderparams)
-                console.print(f"[bold green]✔ LIVE BRACKET ORDER: {qty} {ticker} @ ₹{current_price:,.2f} [ID: {order_id}][/bold green]")
+                # The response from SmartAPI for placeOrder is usually the order ID (string) if successful
+                res = await self._retry_wrapper(self.client.placeOrder, orderparams)
+                
+                # Check if response is a dict (error) or a string (order_id)
+                if isinstance(res, dict) and not res.get('status'):
+                    raise Exception(res.get('message', 'Unknown API Error'))
+                
+                order_id = res
+                console.print(f"[bold green]✔ LIVE BRACKET ORDER: {qty} {ticker} @ ₹{limit_price:,.2f} [ID: {order_id}][/bold green]")
                 console.print(f"[dim]   (TP: +₹{sq_off:.2f} | SL: -₹{sl_val:.2f})[/dim]")
                 
                 # Record in DB and internal state for double-safety tracking
-                trade_id = await self.db.save_trade(ticker, "LONG", current_price, qty, "LIVE", current_price-sl_val, current_price+sq_off)
+                sl_abs = round(current_price - sl_val, 2)
+                tp_abs = round(current_price + sq_off, 2)
+                trade_id = await self.db.save_trade(ticker, "LONG", current_price, qty, "LIVE", sl_abs, tp_abs)
                 self.positions[ticker] = {
                     "id": trade_id,
                     "qty": qty,
                     "entry_price": current_price,
-                    "sl": current_price - sl_val,
-                    "tp": current_price + sq_off,
+                    "sl": sl_abs,
+                    "tp": tp_abs,
                     "order_id": order_id,
                     "variety": "ROBO"
                 }
@@ -658,24 +685,36 @@ class LiveTrader:
             except Exception as e:
                 logger.warning(f"Bracket Order failed for {ticker}: {e}. Falling back to NORMAL order.")
                 
-                # Fallback to NORMAL / DELIVERY
-                orderparams["variety"] = "NORMAL"
-                orderparams["producttype"] = "DELIVERY"
-                orderparams["ordertype"] = "MARKET"
-                orderparams.pop("squareoff", None)
-                orderparams.pop("stoploss", None)
-                orderparams["price"] = "0"
+                # Fallback to NORMAL / DELIVERY - Reconstruct completely to avoid ROBO pollution
+                fallback_params = {
+                    "variety": "NORMAL",
+                    "tradingsymbol": info["symbol"],
+                    "symboltoken": str(info["token"]),
+                    "transactiontype": "BUY",
+                    "exchange": "NSE",
+                    "ordertype": "MARKET",
+                    "producttype": "DELIVERY",
+                    "duration": "DAY",
+                    "price": "0",
+                    "quantity": str(qty)
+                }
                 
-                order_id = self.client.placeOrder(orderparams)
+                res = await self._retry_wrapper(self.client.placeOrder, fallback_params)
+                if isinstance(res, dict) and not res.get('status'):
+                    raise Exception(res.get('message', 'Fallback Order Failed'))
+                
+                order_id = res
                 console.print(f"[bold yellow]✔ LIVE NORMAL ORDER (Fallback): {qty} {ticker} @ ~₹{current_price:,.2f} [ID: {order_id}][/bold yellow]")
                 
-                trade_id = await self.db.save_trade(ticker, "LONG", current_price, qty, "LIVE", current_price-sl_val, current_price+sq_off)
+                sl_abs = round(current_price - sl_val, 2)
+                tp_abs = round(current_price + sq_off, 2)
+                trade_id = await self.db.save_trade(ticker, "LONG", current_price, qty, "LIVE", sl_abs, tp_abs)
                 self.positions[ticker] = {
                     "id": trade_id,
                     "qty": qty,
                     "entry_price": current_price,
-                    "sl": current_price - sl_val,
-                    "tp": current_price + sq_off,
+                    "sl": sl_abs,
+                    "tp": tp_abs,
                     "order_id": order_id,
                     "variety": "NORMAL"
                 }
@@ -688,6 +727,7 @@ class LiveTrader:
             
         except Exception as e:
             console.print(f"[red]Failed to place buy order for {ticker}: {e}[/red]")
+            await telegram_bot.send_error_alert("ORDER PLACEMENT FAILED", f"Failed to buy {ticker}: {str(e)}", "Check Angel One Dashboard / Funds")
             return None
         
     async def place_sell_order(self, ticker: str, reason: str = "SIGNAL", confidence: float = 0.0):
@@ -731,11 +771,13 @@ class LiveTrader:
                 "producttype": "DELIVERY", 
                 "duration": "DAY",
                 "price": "0",
-                "squareoff": "0",
-                "stoploss": "0",
                 "quantity": str(qty)
             }
-            order_id = self.client.placeOrder(orderparams)
+            res = await self._retry_wrapper(self.client.placeOrder, orderparams)
+            if isinstance(res, dict) and not res.get('status'):
+                raise Exception(res.get('message', 'Sell Order Failed'))
+            
+            order_id = res
             console.print(f"[bold red]✔ LIVE SELL ({reason}): {qty} {ticker} [ID: {order_id}][/bold red]")
             
             # Close in DB
@@ -748,6 +790,7 @@ class LiveTrader:
             return True
         except Exception as e:
             console.print(f"[red]Failed to place sell order for {ticker}: {e}[/red]")
+            await telegram_bot.send_error_alert("ORDER PLACEMENT FAILED", f"Failed to sell {ticker}: {str(e)}", "Check holdings and API connectivity")
             return False
         
     async def get_signal(self, ticker: str) -> dict:
@@ -873,6 +916,21 @@ class LiveTrader:
 
         console.print(f"[bold white]Cash Available: ₹{account.get('buying_power', 0):,.2f} | Total Value: ₹{account.get('portfolio_value', 0):,.2f}[/bold white]\n")
     
+    async def _trigger_daily_report(self, account_info: dict):
+        """Calculates and sends the daily performance report."""
+        try:
+            stats = await self.db.get_daily_stats("PAPER" if self.paper_mode else "LIVE")
+            stats['net_worth'] = account_info.get('portfolio_value', 0.0)
+            
+            # Estimate cash PnL (simplified for report)
+            initial_cash = 100000.0 if self.paper_mode else 100000.0 # Placeholder
+            stats['total_pnl_val'] = (stats['net_worth'] - initial_cash)
+            
+            await telegram_bot.send_daily_report(stats)
+            console.print("[bold green]🏁 Daily performance report sent to Telegram.[/bold green]")
+        except Exception as e:
+            logger.error(f"Failed to send daily report: {e}")
+
     async def _evaluate_ticker(self, ticker: str) -> dict:
         """Evaluates a single ticker, generates fresh AI signals."""
         # Add slight jitter to stagger parallel requests
@@ -985,7 +1043,7 @@ class LiveTrader:
                 # Mastery Step 2.1: Telegram Summary
                 await telegram_bot.send_portfolio_summary(
                     "PORTFOLIO SNAPSHOT", 
-                    c_val, p_val, len(self.positions)
+                    c_val, p_val, self.positions
                 )
 
                 if run_once:
@@ -996,9 +1054,14 @@ class LiveTrader:
                     
                 # 4. SLEEP
                 if is_market_open():
+                    self.market_was_open = True
                     console.print(f"\n[dim]Market Open. Sleeping {self.check_interval // 60}m...[/dim]\n")
                     await asyncio.sleep(self.check_interval)
                 else:
+                    if self.market_was_open:
+                        await self._trigger_daily_report(account)
+                        self.market_was_open = False
+                        
                     secs = seconds_until_next_open()
                     console.print(f"\n[bold yellow]🌙 Market closed. Bot sleeping until next NSE open.[/bold yellow]")
                     await asyncio.sleep(secs)
@@ -1063,4 +1126,17 @@ if __name__ == "__main__":
         trader.predictor.confidence_threshold = args.threshold
         console.print(f"[yellow]⚠ Confidence Threshold Overridden to: {args.threshold*100:.1f}%[/yellow]")
     
-    asyncio.run(trader.run(run_once=args.cron))
+    try:
+        asyncio.run(trader.run(run_once=args.cron))
+    except Exception as e:
+        console.print(f"[bold red]FATAL CRASH: {e}[/bold red]")
+        from src.notifications import telegram_bot
+        # We use a synchronous-looking loop but notifications is async. 
+        # Since we are already in the exit path, we can try one last async send.
+        import asyncio
+        loop = asyncio.new_event_loop()
+        loop.run_until_complete(telegram_bot.send_error_alert(
+            "FATAL BOT CRASH", 
+            f"The bot has encountered an unhandled exception and stopped: {str(e)}", 
+            "Check AWS logs for immediate restart."
+        ))

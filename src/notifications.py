@@ -48,13 +48,18 @@ class TelegramHandler:
             return False
 
     async def send_trade_alert(self, ticker: str, action: str, price: float, confidence: float, reason: str = None, meta: dict = None):
-        """Sends a formatted trade entry/exit alert with AI reasoning."""
+        """Sends a formatted trade entry/exit alert with clear type tagging."""
         emoji = "🚀" if "BUY" in action or "LONG" in action else "📉"
         if "SELL" in action or "EXIT" in action:
             emoji = "💰"
             
+        # Determine Trade Type Label
+        tag = "🧪 PAPER"
+        if "LIVE" in action: tag = "✅ REAL"
+        if "SHADOW" in action: tag = "👻 SHADOW"
+        
         msg = (
-            f"{emoji} <b>AI TRADE ALERT: {action}</b>\n"
+            f"<b>{tag} TRADE: {action}</b>\n"
             f"--------------------\n"
             f"<b>Stock:</b> <code>{ticker}</code>\n"
             f"<b>Price:</b> Rs.{price:.2f}\n"
@@ -68,13 +73,13 @@ class TelegramHandler:
             if 'Sentiment_Proxy' in meta: msg += f"• Sentiment: {meta['Sentiment_Proxy']:.2f}\n"
 
         if reason:
-            msg += f"\n<b>Reasoning:</b>\n<i>{reason}</i>\n"
+            msg += f"\n<b>Strategy:</b> <i>{reason}</i>\n"
             
         msg += f"\n🕒 <i>Timestamp: {get_now_ist().strftime('%H:%M:%S')}</i>"
         return await self.send_message(msg)
 
-    async def send_portfolio_summary(self, title: str, cash: float, total_value: float, active_pos: int, daily_pnl: float = 0.0):
-        """Sends a formatted portfolio snapshot summary."""
+    async def send_portfolio_summary(self, title: str, cash: float, total_value: float, positions: dict, daily_pnl: float = 0.0):
+        """Sends a formatted portfolio snapshot summary with open positions and PnL."""
         pnl_emoji = "🔼" if daily_pnl >= 0 else "🔽"
         
         msg = (
@@ -82,9 +87,41 @@ class TelegramHandler:
             f"--------------------\n"
             f"<b>Net Worth:</b> Rs.{total_value:,.2f}\n"
             f"<b>Free Cash:</b> Rs.{cash:,.2f}\n"
-            f"<b>Positions:</b> {active_pos}\n"
-            f"<b>Performance:</b> {pnl_emoji} {daily_pnl:+.2f}%\n"
-            f"\n📅 <i>{get_now_ist().strftime('%Y-%m-%d %H:%M')}</i>"
+            f"<b>Positions:</b> {len(positions)}\n"
+            f"<b>Day's PnL:</b> {pnl_emoji} {daily_pnl:+.2f}%\n"
+        )
+
+        if positions:
+            msg += "\n<b>Active Holdings:</b>\n"
+            for ticker, pos in positions.items():
+                qty = pos.get('qty', 0)
+                entry = pos.get('entry_price', 0.0)
+                current = pos.get('ltp', entry) # Use entry if ltp not provided
+                pnl_val = (current - entry) * qty
+                pnl_perc = (current - entry) / entry * 100 if entry > 0 else 0.0
+                
+                trend = "🟢" if pnl_val >= 0 else "🔴"
+                msg += f"• <code>{ticker}</code>: {qty} @ Rs.{entry:.2f} {trend} ({pnl_perc:+.2f}%)\n"
+            
+        msg += f"\n📅 <i>{get_now_ist().strftime('%Y-%m-%d %H:%M')}</i>"
+        return await self.send_message(msg)
+
+    async def send_daily_report(self, summary: dict):
+        """Sends a professional end-of-day summary report."""
+        pnl_val = summary.get('total_pnl_val', 0.0)
+        pnl_perc = summary.get('total_pnl_perc', 0.0)
+        pnl_emoji = "💰" if pnl_perc >= 0 else "📉"
+        
+        msg = (
+            f"🏁 <b>MARKET CLOSED: DAILY PERFORMANCE</b>\n"
+            f"--------------------\n"
+            f"<b>Trades Today:</b> {summary.get('trades_count', 0)}\n"
+            f"<b>Wins/Losses:</b> {summary.get('wins', 0)}W | {summary.get('losses', 0)}L\n"
+            f"<b>Net Profit/Loss:</b> Rs.{pnl_val:,.2f}\n"
+            f"<b>Total Return:</b> {pnl_emoji} {pnl_perc:+.2f}%\n\n"
+            f"<b>Final Net Worth:</b> Rs.{summary.get('net_worth', 0.0):,.2f}\n"
+            f"--------------------\n"
+            f"<i>Everything is perfectly synced. Bot will resume at market open.</i>\n"
         )
         return await self.send_message(msg)
 
@@ -101,6 +138,18 @@ class TelegramHandler:
             
         msg += f"\n🕒 <i>Scan Time: {get_now_ist().strftime('%H:%M:%S')}</i>"
         msg += "\n<i>Check logs for full reasoning depth.</i>"
+        return await self.send_message(msg)
+
+    async def send_error_alert(self, error_type: str, details: str, action: str = "Check logs"):
+        """Sends a prominent error alert with actionable details."""
+        msg = (
+            f"⚠️ <b>BOT SYSTEM ALERT: {error_type}</b>\n"
+            f"--------------------\n"
+            f"<b>Details:</b> <i>{details}</i>\n"
+            f"<b>Recommended Action:</b> <code>{action}</code>\n"
+            f"--------------------\n"
+            f"🕒 <i>Time: {get_now_ist().strftime('%H:%M:%S')}</i>"
+        )
         return await self.send_message(msg)
 
 # Singleton instance

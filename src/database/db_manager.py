@@ -121,3 +121,47 @@ class DBManager:
                 portfolio_type
             )
             return float(val) if val is not None else None
+
+    async def get_latest_signal(self, symbol: str) -> dict:
+        """Retrieves the latest signal for a given symbol."""
+        try:
+            ticker_id = await self.get_ticker_id(symbol)
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT * FROM signals WHERE ticker_id = $1 ORDER BY time DESC LIMIT 1",
+                    ticker_id
+                )
+                if row:
+                    return {
+                        "prediction": row['prediction'],
+                        "confidence": row['confidence'],
+                        "meta": json.loads(row['metadata']) if row['metadata'] else {}
+                    }
+                return None
+        except Exception as e:
+            logger.error(f"Error fetching latest signal: {e}")
+            return None
+
+    async def get_daily_stats(self, portfolio_type: str = "PAPER") -> dict:
+        """Calculates performance statistics for the current day."""
+        async with self.pool.acquire() as conn:
+            today = get_now_ist().date()
+            rows = await conn.fetch(
+                """
+                SELECT * FROM trades 
+                WHERE portfolio_type = $1 AND CAST(entry_time AS DATE) = $2
+                """,
+                portfolio_type, today
+            )
+            
+            wins = [r for r in rows if r['status'] == 'CLOSED' and (r['pnl_perc'] or 0) > 0]
+            losses = [r for r in rows if r['status'] == 'CLOSED' and (r['pnl_perc'] or 0) <= 0]
+            
+            total_pnl_perc = sum([(r['pnl_perc'] or 0.0) for r in rows if r['status'] == 'CLOSED'])
+            
+            return {
+                "trades_count": len(rows),
+                "wins": len(wins),
+                "losses": len(losses),
+                "total_pnl_perc": total_pnl_perc
+            }
