@@ -1,9 +1,6 @@
 import pandas as pd
 import numpy as np
 import logging
-import torch
-import torch.nn as nn
-import torch.optim as optim
 import joblib
 import os
 from sklearn.model_selection import TimeSeriesSplit
@@ -11,26 +8,32 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.metrics import accuracy_score
 from sklearn.preprocessing import StandardScaler
-from torch.utils.data import DataLoader, TensorDataset
-from candle_cnn import CandleCNNClassifier, build_image_dataset
+from sklearn.preprocessing import StandardScaler
+# Lazy imports for Torch models performed within classes to save memory
 
 logger = logging.getLogger(__name__)
 
-class LSTMModel(nn.Module):
-    def __init__(self, input_size, hidden_size=64, num_layers=2):
-        super(LSTMModel, self).__init__()
-        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.2)
-        self.fc = nn.Linear(hidden_size, 1)
-
-    def forward(self, x):
-        # x shape: (batch_size, sequence_length, features)
-        out, _ = self.lstm(x)
-        out = out[:, -1, :] # Get the last sequence output
-        out = self.fc(out)
-        return out
+class LSTMModel: # We will define this when needed or just use a placeholder here if not skip_dl
+    pass
 
 class PyTorchLSTMClassifier:
     def __init__(self, input_size=None, sequence_length=10, epochs=20, lr=0.001):
+        import torch
+        import torch.nn as nn
+        
+        class _LSTMModel(nn.Module):
+            def __init__(self, input_size, hidden_size=64, num_layers=2):
+                super(_LSTMModel, self).__init__()
+                self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.2)
+                self.fc = nn.Linear(hidden_size, 1)
+
+            def forward(self, x):
+                out, _ = self.lstm(x)
+                out = out[:, -1, :] 
+                out = self.fc(out)
+                return out
+
+        self.model_class = _LSTMModel
         self.input_size = input_size
         self.sequence_length = sequence_length
         self.epochs = epochs
@@ -40,8 +43,8 @@ class PyTorchLSTMClassifier:
 
     def _init_model(self, x_shape):
         if self.model is None:
-            input_dim = x_shape[2] # (batch, seq, feature)
-            self.model = LSTMModel(input_dim)
+            input_dim = x_shape[2] 
+            self.model = self.model_class(input_dim)
             self.model.to(self.device)
 
     def _create_sequences(self, X, y):
@@ -94,12 +97,10 @@ class PyTorchLSTMClassifier:
         torch.save(self.model.state_dict(), path)
 
     def load(self, path: str):
-        # We need to load state dict but we must instantiate model first.
-        # It's tricky because input_size is unknown until fit(), but for loading we can infer from state_dict.
+        import torch
         state_dict = torch.load(path, map_location=self.device, weights_only=True)
-        # Infer input size from lstm.weight_ih_l0
         in_dim = state_dict['lstm.weight_ih_l0'].shape[1]
-        self.model = LSTMModel(in_dim)
+        self.model = self.model_class(in_dim)
         self.model.to(self.device)
         self.model.load_state_dict(state_dict)
         self.model.eval()
@@ -165,11 +166,13 @@ class MarketPredictor:
                 max_depth=params.get("cgbm_max_depth", None),
                 random_state=42
             ),
-            "Candle CNN": CandleCNNClassifier(epochs=15, lr=0.001),
+            "Candle CNN": None, # Will instantiate below if not skip_dl
         }
         
-        # Supercharges Optuna ML tuning by skipping Deep Learning network training
-        if params.get("skip_dl", False):
+        if not params.get("skip_dl", False):
+            from candle_cnn import CandleCNNClassifier
+            self.models["Candle CNN"] = CandleCNNClassifier(epochs=15, lr=0.001)
+        else:
             self.models.pop("LSTM Neural Net", None)
             self.models.pop("Candle CNN", None)
             
