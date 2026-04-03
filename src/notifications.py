@@ -140,6 +140,69 @@ class TelegramHandler:
         msg += "\n<i>Check logs for full reasoning depth.</i>"
         return await self.send_message(msg)
 
+    async def send_hourly_summary(self, paper_cash: float, shadow_cash: float, daily_trades: list, current_prices: dict):
+        """Sends a high-level hourly progress update with segmented performance tables."""
+        paper_trades = [t for t in daily_trades if t['portfolio_type'] == 'PAPER']
+        shadow_trades = [t for t in daily_trades if t['portfolio_type'] == 'SHADOW']
+        
+        # Calculate daily invested
+        paper_invested = sum([t['qty'] * t['entry_price'] for t in paper_trades if t['status'] == 'OPEN'])
+        shadow_invested = sum([t['qty'] * t['entry_price'] for t in shadow_trades if t['status'] == 'OPEN'])
+        
+        # Win Rate
+        total_closed = [t for t in daily_trades if t['status'] == 'CLOSED']
+        wins = [t for t in total_closed if (t['pnl_perc'] or 0) > 0]
+        win_rate = (len(wins) / len(total_closed) * 100) if total_closed else 0
+        
+        # Market Context (Simple average relative move of watchlist)
+        moves = []
+        for t in current_prices:
+            # Note: This is an hourly proxy, real trend needs opening price comparison
+            moves.append(0) # Placeholder for now
+            
+        msg = (
+            f"🕚 <b>HOURLY SYSTEM UPDATE</b>\n"
+            f"--------------------\n"
+            f"💰 <b>PORTFOLIO HEALTH</b>\n"
+            f"• <b>Paper Cash:</b> Rs.{paper_cash:,.2f}\n"
+            f"• <b>Shadow Cash:</b> Rs.{shadow_cash:,.2f}\n"
+            f"• <b>Total Invested Today:</b> Rs.{paper_invested + shadow_invested:,.2f}\n"
+            f"• <b>Today's Win Rate:</b> {win_rate:.1f}%\n"
+            f"--------------------\n"
+        )
+        
+        # Segmented Tables
+        for label, trades in [("🧪 PAPER TRADES", paper_trades), ("👻 SHADOW TRADES", shadow_trades)]:
+            if not trades: continue
+            msg += f"<b>{label}</b>\n"
+            for t in trades:
+                stock = t['symbol']
+                side = t['type']
+                entry = t['entry_price']
+                status = t['status']
+                ltp = current_prices.get(stock, entry)
+                
+                if status == 'OPEN':
+                    pnl = (ltp - entry) / entry * 100 if entry > 0 else 0
+                    trend = "🟢" if pnl >= 0 else "🔴"
+                    msg += f"• <code>{stock}</code>: {side} @ {entry:.1f} → {ltp:.1f} {trend} ({pnl:+.2f}%)\n"
+                    
+                    # AT RISK MONITOR (within 0.25% of SL)
+                    sl = t.get('stop_loss')
+                    if sl and ltp > 0:
+                        dist_to_sl = abs(ltp - sl) / ltp * 100
+                        if dist_to_sl < 0.25:
+                            msg += f"   ⚠️ <b>AT RISK: Close to Stop Loss!</b>\n"
+                else:
+                    exit_p = t.get('exit_price', 0)
+                    pnl = t.get('pnl_perc', 0) * 100
+                    trend = "✅" if pnl >= 0 else "❌"
+                    msg += f"• <code>{stock}</code>: {side} (CLOSED @ {exit_p:.1f}) {trend} ({pnl:+.2f}%)\n"
+            msg += "\n"
+
+        msg += f"🕒 <i>Next update in 60 minutes.</i>"
+        return await self.send_message(msg)
+
     async def send_error_alert(self, error_type: str, details: str, suggested_action: str = "Check logs"):
         """Sends a prominent error alert with actionable details."""
         msg = (

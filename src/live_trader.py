@@ -152,10 +152,15 @@ class LiveTrader:
                 logger.warning(f"Could not load cached models: {e}. Will retrain.")
         
         self.paper_mode = paper_mode
-        # Portfolio-wide state
-        self.virtual_cash = 100000.0
-        self.positions = {}  # {ticker: {"qty": q, "entry_price": p, "symbol": s, "token": t}}
+        self.virtual_cash = 100000.0 if paper_mode else 0.0
+        self.shadow_cash = 1000000.0
+        self.positions = {}
+        self.shadow_positions = {}
+        self.running = True
+        self.market_was_open = False
+        self.last_hourly_summary_time = None # Throttling for Telegram updates
         
+        self.db = DBManager()
         self.state_file = "paper_portfolio_state.json"
         self.log_file = "paper_portfolio_trades.csv"
         self.shadow_log_file = "logs/shadow_trades.csv"
@@ -1108,8 +1113,8 @@ class LiveTrader:
                         elif pred == 1 and self.positions.get(ticker):
                             console.print(f"[dim]ℹ Skipping BUY for {ticker}: Already in position.[/dim]")
                             
-                    # 3.1 Send Scan Summary
-                    await telegram_bot.send_scan_summary(signals_to_report)
+                    # 3.1 Silence 2-minute scan summaries (Hourly only)
+                    # await telegram_bot.send_scan_summary(signals_to_report)
                 
                 # Mastery Step 2: Log Portfolio Snapshots
                 p_val = account["portfolio_value"]
@@ -1117,12 +1122,30 @@ class LiveTrader:
                 await self.db.log_portfolio_state(p_val, c_val, 0.0, "PAPER" if self.paper_mode else "LIVE")
                 await self.db.log_portfolio_state(self.shadow_cash, self.shadow_cash, 0.0, "SHADOW")
 
-                # Mastery Step 2.1: Telegram Summary & Heartbeat
-                await telegram_bot.send_portfolio_summary(
-                    "HEARTBEAT: SCAN COMPLETE", 
-                    c_val, p_val, self.positions
-                )
-                logger.info(f"💓 Heartbeat: Scan cycle complete. Portfolio Value: ₹{p_val:,.2f}")
+                # Mastery Step 2.1: Enforced Hourly Summary (instead of every 2 mins)
+                now = get_now_ist()
+                should_send_summary = False
+                if self.last_hourly_summary_time is None:
+                    should_send_summary = True
+                else:
+                    elapsed = (now - self.last_hourly_summary_time).total_seconds()
+                    if elapsed >= 3600: # 60 minutes
+                        should_send_summary = True
+                
+                if should_send_summary and is_market_open():
+                    daily_trades = await self.db.get_all_daily_trades()
+                    current_prices = {t: sig.get("last_price", 0) for t, sig in all_signals.items()}
+                    
+                    await telegram_bot.send_hourly_summary(
+                        paper_cash=c_val,
+                        shadow_cash=self.shadow_cash,
+                        daily_trades=daily_trades,
+                        current_prices=current_prices
+                    )
+                    self.last_hourly_summary_time = now
+                    logger.info(f"🕐 Hourly Summary sent to Telegram. Portfolio: ₹{p_val:,.2f}")
+                else:
+                    logger.info(f"💓 Internal Heartbeat: Scan complete. Next summary in {60 - int((now - self.last_hourly_summary_time).total_seconds() // 60) if self.last_hourly_summary_time else 0}m")
 
                 if run_once:
                     if self.paper_mode:

@@ -188,3 +188,19 @@ class DBManager:
                 "losses": len(losses),
                 "total_pnl_perc": total_pnl_perc
             }
+
+    async def get_all_daily_trades(self):
+        """Retrieves all trades for the current day across all portfolio types."""
+        async with self.pool.acquire() as conn:
+            today = get_now_ist().date()
+            rows = await conn.fetch(
+                """
+                SELECT t.*, tk.symbol 
+                FROM trades t
+                JOIN tickers tk ON t.ticker_id = tk.id
+                WHERE CAST(t.entry_time AS DATE) = $1
+                ORDER BY t.entry_time DESC
+                """,
+                today
+            )
+            return [dict(r) for r in rows]
