@@ -894,11 +894,21 @@ class LiveTrader:
                 last_row = df_features.tail(1).copy()
                 res = await asyncio.to_thread(self.predictor.infer_live, last_row)
                 
-                # Mastery Step 2: Log signal to DB
+                # 2. Hardened Signal Validation (Panic Alert)
                 if res:
                     res["last_price"] = float(last_row['Close'].iloc[-1])
                     avg_pred = res.get("prediction", 0)
                     conf = res.get("confidence", 0.0)
+                    
+                    # Panic Alert: If confidence is literally 0.0 during market hours, something is broken.
+                    if conf <= 0.0 and is_market_open():
+                        logger.error(f"CRITICAL: Zero confidence signal for {ticker}. Model/Data pipeline might be corrupted.")
+                        await telegram_bot.send_error_alert(
+                            "ZERO CONFIDENCE SIGNAL", 
+                            f"Model failed to produce a valid probability for {ticker}.",
+                            suggested_action="Check AWS logs / Retrain models"
+                        )
+                    
                     votes = str(res.get("votes", {}))
                     await self.db.log_signal(ticker, avg_pred, conf, voter_split=votes, meta=res)
                     
@@ -1107,11 +1117,12 @@ class LiveTrader:
                 await self.db.log_portfolio_state(p_val, c_val, 0.0, "PAPER" if self.paper_mode else "LIVE")
                 await self.db.log_portfolio_state(self.shadow_cash, self.shadow_cash, 0.0, "SHADOW")
 
-                # Mastery Step 2.1: Telegram Summary
+                # Mastery Step 2.1: Telegram Summary & Heartbeat
                 await telegram_bot.send_portfolio_summary(
-                    "PORTFOLIO SNAPSHOT", 
+                    "HEARTBEAT: SCAN COMPLETE", 
                     c_val, p_val, self.positions
                 )
+                logger.info(f"💓 Heartbeat: Scan cycle complete. Portfolio Value: ₹{p_val:,.2f}")
 
                 if run_once:
                     if self.paper_mode:
