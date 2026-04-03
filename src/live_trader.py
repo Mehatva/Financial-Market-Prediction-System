@@ -60,10 +60,10 @@ console_handler = logging.StreamHandler()
 console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 
-DEFAULT_CHECK_INTERVAL_SECONDS = 900  # 15 minutes
+DEFAULT_CHECK_INTERVAL_SECONDS = 120  # 2 minutes (Optimized to reduce slippage)
 POSITION_PCT = 0.95
 PROFIT_TARGET_PCT = 0.015
-STOP_LOSS_PCT = 0.010
+STOP_LOSS_PCT = 0.015  # Increased to 1.5% as requested
 TRAILING_STOP_ACTIVATION_PCT = 0.010  # 1.0% profit triggers trailing stop
 TRAILING_STOP_CALLBACK_PCT = 0.005    # 0.5% drop from high triggers exit
 
@@ -626,14 +626,21 @@ class LiveTrader:
 
     async def place_buy_order(self, ticker: str, current_price: float, confidence: float = 0.0):
         try:
+            # 1. Duplicate Protection: Don't buy if we already have a position
+            if ticker in self.positions:
+                logger.info(f"Skipping buy for {ticker}: Position already open.")
+                return None
+
             info = self.angel_info.get(ticker)
             if not info: return None
 
             if current_price <= 0:
                 current_price = await self.get_live_price(ticker)
-                if current_price <= 0:
-                    console.print(f"[red]Cannot buy {ticker}: Could not determine current price.[/red]")
-                    return None
+                
+            # 2. Hardened Price Validation
+            if current_price <= 0:
+                console.print(f"[red]Cannot buy {ticker}: Could not determine current price (LTP was 0).[/red]")
+                return None
                     
             account = await self.get_account_info()
             available_cash = account["buying_power"]
