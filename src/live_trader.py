@@ -530,7 +530,7 @@ class LiveTrader:
             # get_smartapi_client() now handles its own self-healing re-auth
             self.client = get_smartapi_client()
             if not self.client:
-                await telegram_bot.send_error_alert("CRITICAL: API REPAIR FAILED", "Bot could not re-authenticate automatically. Credentials might be invalid.", "Check .env on AWS")
+                await telegram_bot.send_error_alert("CRITICAL: API REPAIR FAILED", "Bot could not re-authenticate automatically. Credentials might be invalid.", suggested_action="Check .env on AWS")
                 return False
                 
             return True
@@ -781,7 +781,7 @@ class LiveTrader:
             
         except Exception as e:
             console.print(f"[red]Failed to place buy order for {ticker}: {e}[/red]")
-            await telegram_bot.send_error_alert("ORDER PLACEMENT FAILED", f"Failed to buy {ticker}: {str(e)}", "Check Angel One Dashboard / Funds")
+            await telegram_bot.send_error_alert("ORDER PLACEMENT FAILED", f"Failed to buy {ticker}: {str(e)}", suggested_action="Check Angel One Dashboard / Funds")
             return None
         
     async def place_sell_order(self, ticker: str, reason: str = "SIGNAL", confidence: float = 0.0):
@@ -846,7 +846,7 @@ class LiveTrader:
             return True
         except Exception as e:
             console.print(f"[red]Failed to place sell order for {ticker}: {e}[/red]")
-            await telegram_bot.send_error_alert("ORDER PLACEMENT FAILED", f"Failed to sell {ticker}: {str(e)}", "Check holdings and API connectivity")
+            await telegram_bot.send_error_alert("ORDER PLACEMENT FAILED", f"Failed to sell {ticker}: {str(e)}", suggested_action="Check holdings and API connectivity")
             return False
         
     async def get_signal(self, ticker: str) -> dict:
@@ -1198,5 +1198,5 @@ if __name__ == "__main__":
         loop.run_until_complete(telegram_bot.send_error_alert(
             "FATAL BOT CRASH", 
             f"The bot has encountered an unhandled exception and stopped: {str(e)}", 
-            "Check AWS logs for immediate restart."
+            suggested_action="Check AWS logs for immediate restart."
         ))

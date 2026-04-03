@@ -47,19 +47,19 @@ class TelegramHandler:
             logger.error(f"Failed to send Telegram message: {e}")
             return False
 
-    async def send_trade_alert(self, ticker: str, action: str, price: float, confidence: float, reason: str = None, meta: dict = None):
+    async def send_trade_alert(self, ticker: str, side: str, price: float, confidence: float, reason: str = None, meta: dict = None):
         """Sends a formatted trade entry/exit alert with clear type tagging."""
-        emoji = "🚀" if "BUY" in action or "LONG" in action else "📉"
-        if "SELL" in action or "EXIT" in action:
+        emoji = "🚀" if "BUY" in side or "LONG" in side else "📉"
+        if "SELL" in side or "EXIT" in side:
             emoji = "💰"
             
         # Determine Trade Type Label
         tag = "🧪 PAPER"
-        if "LIVE" in action: tag = "✅ REAL"
-        if "SHADOW" in action: tag = "👻 SHADOW"
+        if "LIVE" in side: tag = "✅ REAL"
+        if "SHADOW" in side: tag = "👻 SHADOW"
         
         msg = (
-            f"<b>{tag} TRADE: {action}</b>\n"
+            f"<b>{tag} TRADE: {side}</b>\n"
             f"--------------------\n"
             f"<b>Stock:</b> <code>{ticker}</code>\n"
             f"<b>Price:</b> Rs.{price:.2f}\n"
@@ -140,13 +140,13 @@ class TelegramHandler:
         msg += "\n<i>Check logs for full reasoning depth.</i>"
         return await self.send_message(msg)
 
-    async def send_error_alert(self, error_type: str, details: str, action: str = "Check logs"):
+    async def send_error_alert(self, error_type: str, details: str, suggested_action: str = "Check logs"):
         """Sends a prominent error alert with actionable details."""
         msg = (
             f"⚠️ <b>BOT SYSTEM ALERT: {error_type}</b>\n"
             f"--------------------\n"
             f"<b>Details:</b> <i>{details}</i>\n"
-            f"<b>Recommended Action:</b> <code>{action}</code>\n"
+            f"<b>Recommended Action:</b> <code>{suggested_action}</code>\n"
             f"--------------------\n"
             f"🕒 <i>Time: {get_now_ist().strftime('%H:%M:%S')}</i>"
         )
