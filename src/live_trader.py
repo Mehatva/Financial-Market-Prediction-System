@@ -177,6 +177,9 @@ class LiveTrader:
         self.model_lock = asyncio.Lock()       # Lock for shared model training
         self.db = DBManager()                  # Mastery Step 2: Database Manager
         self.market_was_open = False           # State tracking for end-of-day reports
+        self.running = True                    # Running flag for graceful shutdown
+        self.shutdown_event = asyncio.Event()  # Event to interrupt sleeps
+        self._setup_signal_handlers()          # Mastery Step 2.1: Graceful Shutdown
         
         # 4. PRE-LOAD MODELS (Mastery: Persistent state)
         self._models_loaded = False
@@ -190,6 +193,33 @@ class LiveTrader:
         except Exception as e:
             logger.warning(f"Failed to pre-load models: {e}")
             
+    def _setup_signal_handlers(self):
+        """Registers signal handlers for graceful shutdown."""
+        try:
+            import signal
+            loop = asyncio.get_event_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._shutdown(s)))
+        except (NotImplementedError, RuntimeError):
+            # Happens on Windows or if no loop is running yet
+            pass
+
+    async def _shutdown(self, sig):
+        """Saves final state and stops the main loop."""
+        logger.info(f"🛑 Received signal {sig.name}. Shutting down gracefully...")
+        self.running = False
+        self.shutdown_event.set() # Wake up from any interruptible sleeps
+        self._save_paper_state()
+        self._save_shadow_state()
+        logger.info("✔ Final states flushed to disk. Bot will stop on next cycle.")
+
+    async def _interruptible_sleep(self, seconds):
+        """Sleeps for a duration or until shutdown is triggered."""
+        try:
+            await asyncio.wait_for(self.shutdown_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass # Normal timeout reached
+
     def _check_retrain_needed(self):
         """Checks if models are older than 7 days and forces retraining if so."""
         scaler_path = os.path.join(self.models_dir, "scaler.pkl")
@@ -331,6 +361,7 @@ class LiveTrader:
         }
         console.print(f"[bold cyan]👻 SHADOW BUY [LONG] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold cyan]")
         await telegram_bot.send_trade_alert(ticker, "SHADOW BUY", price, confidence, "AI SIGNAL")
+        self._save_shadow_state()
 
     async def _execute_shadow_short(self, ticker: str, price: float, confidence: float):
         if ticker in self.shadow_positions: return
@@ -352,6 +383,7 @@ class LiveTrader:
         }
         console.print(f"[bold red]👻 SHADOW SHORT [SHORT] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold red]")
         await telegram_bot.send_trade_alert(ticker, "SHADOW SHORT", price, confidence, "AI SIGNAL")
+        self._save_shadow_state()
 
     async def _execute_shadow_sell(self, ticker: str, price: float, reason: str = "SIGNAL"):
         pos = self.shadow_positions.get(ticker)
@@ -374,6 +406,7 @@ class LiveTrader:
         del self.shadow_positions[ticker]
         console.print(f"[bold yellow]👻 SHADOW EXIT {ticker} at ₹{price:.2f} | PnL: {pnl*100:.2f}% | Reason: {reason}[/bold yellow]")
         await telegram_bot.send_trade_alert(ticker, f"SHADOW EXIT ({reason})", price, pnl)
+        self._save_shadow_state()
 
     async def _update_shadow_positions(self):
         """Monitors and exits shadow trades based on profit targets, stop losses, and trailing stops."""
@@ -442,6 +475,7 @@ class LiveTrader:
                     console.print(f"[bold green]✔ ROBO CLOSED ({reason}): {ticker} @ ~₹{current_price:,.2f}[/bold green]")
                     await telegram_bot.send_trade_alert(ticker, f"BO EXIT ({reason})", current_price, pnl_pct)
                     del self.positions[ticker]
+                    self._save_paper_state()
             else:
                 # PAPER or NORMAL - Bot must manage the exit
                 if current_price <= sl:
@@ -650,6 +684,7 @@ class LiveTrader:
                 meta = signal.get("meta") if signal else {}
                 
                 await telegram_bot.send_trade_alert(ticker, "PAPER BUY", current_price, confidence, "AI SIGNAL", meta=meta)
+                self._save_paper_state() # Hardening: Save state immediately
                 return trade_id
 
             # LIVE MODE: Try Bracket Order (ROBO) first
@@ -698,6 +733,7 @@ class LiveTrader:
                 meta = signal.get("meta") if signal else {}
                 
                 await telegram_bot.send_trade_alert(ticker, "LIVE BUY (BO)", current_price, confidence, "EXCHANGE MANAGED", meta=meta)
+                self._save_paper_state() # Hardening: Save state immediately
                 return order_id
             except Exception as e:
                 logger.warning(f"Bracket Order failed for {ticker}: {e}. Falling back to NORMAL order.")
@@ -740,6 +776,7 @@ class LiveTrader:
                 meta = signal.get("meta") if signal else {}
                 
                 await telegram_bot.send_trade_alert(ticker, "LIVE BUY (NORMAL)", current_price, confidence, "BOT MANAGED SL/TP", meta=meta)
+                self._save_paper_state() # Hardening: Save state immediately
                 return order_id
             
         except Exception as e:
@@ -764,9 +801,10 @@ class LiveTrader:
                 realized_pnl = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
                 
                 await self.db.close_trade(pos["id"], current_price, realized_pnl)
-                console.print(f"[bold magenta]✔ PAPER SELL ({reason}): {qty} {ticker} @ ~₹{current_price:,.2f} [PnL: {realized_pnl*100:.2f}%][/bold magenta]")
-                await telegram_bot.send_trade_alert(ticker, f"PAPER SELL ({reason})", current_price, realized_pnl, action="SELL")
                 del self.positions[ticker]
+                console.print(f"[bold magenta]✔ PAPER SELL ({reason}): {qty} {ticker} @ ~₹{current_price:,.2f} [PnL: {realized_pnl*100:.2f}%][/bold magenta]")
+                await telegram_bot.send_trade_alert(ticker, f"PAPER SELL ({reason})", current_price, realized_pnl)
+                self._save_paper_state() # Hardening: Save state immediately
                 return True
 
             # LIVE SELL 
@@ -804,6 +842,7 @@ class LiveTrader:
             
             await telegram_bot.send_trade_alert(ticker, f"LIVE SELL ({reason})", ltp, pnl)
             del self.positions[ticker]
+            self._save_paper_state() # Hardening: Save state immediately
             return True
         except Exception as e:
             console.print(f"[red]Failed to place sell order for {ticker}: {e}[/red]")
@@ -978,7 +1017,7 @@ class LiveTrader:
         if self.paper_mode:
             console.print("[bold magenta]⚠ OPERATING IN SHARED PORTFOLIO PAPER MODE ⚠[/bold magenta]")
         
-        while True:
+        while self.running:
             try:
                 # 0. CONNECT TO DB (Only once)
                 if not self.db.pool:
@@ -989,7 +1028,7 @@ class LiveTrader:
                 health_ok = await self.check_system_health()
                 if not health_ok:
                     logger.error("System health check FAILED. Retrying in 60s...")
-                    await asyncio.sleep(60)
+                    await self._interruptible_sleep(60)
                     continue
 
                 # 0.1 WARM UP SESSION (Avoid parallel login race conditions)
@@ -1077,7 +1116,7 @@ class LiveTrader:
                 if is_market_open():
                     self.market_was_open = True
                     console.print(f"\n[dim]Market Open. Sleeping {self.check_interval // 60}m...[/dim]\n")
-                    await asyncio.sleep(self.check_interval)
+                    await self._interruptible_sleep(self.check_interval)
                 else:
                     if self.market_was_open:
                         await self._trigger_daily_report(account)
@@ -1085,7 +1124,7 @@ class LiveTrader:
                         
                     secs = seconds_until_next_open()
                     console.print(f"\n[bold yellow]🌙 Market closed. Bot sleeping until next NSE open.[/bold yellow]")
-                    await asyncio.sleep(secs)
+                    await self._interruptible_sleep(secs)
                 
             except KeyboardInterrupt:
                 console.print("\n[bold red]Bot stopped by user.[/bold red]")

@@ -8,7 +8,6 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.metrics import accuracy_score
 from sklearn.preprocessing import StandardScaler
-from sklearn.preprocessing import StandardScaler
 # Lazy imports for Torch models performed within classes to save memory
 
 logger = logging.getLogger(__name__)
