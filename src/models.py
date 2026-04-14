@@ -446,16 +446,16 @@ class MarketPredictor:
         # Scale features
         X_scaled = self.scaler.fit_transform(X)
         
-        # Candles pattern features mapping for GBM
+        # Pattern features mapping for GBM (Force array to avoid warnings)
         bullish_patterns = ['Pat_Hammer', 'Pat_BullishEngulfing', 'Pat_MorningStar']
         bearish_patterns = ['Pat_ShootingStar', 'Pat_BearishEngulfing', 'Pat_EveningStar']
         neutral_patterns = ['Pat_Doji', 'Pat_SpinningTop']
         pattern_cols = [col for col in X.columns if col in bullish_patterns + bearish_patterns + neutral_patterns]
-        X_pat = X[pattern_cols] if pattern_cols else X_scaled
+        X_pat = X[pattern_cols].values if pattern_cols else X_scaled
         
         # Train on everything EXCEPT the last row
         X_train = X_scaled[:-1]
-        X_train_pat = X_pat.iloc[:-1] if isinstance(X_pat, pd.DataFrame) else X_pat[:-1]
+        X_train_pat = X_pat[:-1]
         y_train = y.iloc[:-1]
         
         # The row we want to predict
@@ -571,8 +571,8 @@ class MarketPredictor:
         X = data.drop(columns=['Next_Day_Return', 'Target', 'Date', 'Datetime'], errors='ignore')
         X = X.select_dtypes(include=[np.number]).astype(np.float32)
         
-        # Scale features
-        X_scaled = self.scaler.transform(X)
+        # Consistency: Always transform as values to avoid feature name mismatch warnings
+        X_scaled = self.scaler.transform(X.values if hasattr(X, 'values') else X)
         
         # Pattern features mapping
         bullish_patterns = ['Pat_Hammer', 'Pat_BullishEngulfing', 'Pat_MorningStar']
@@ -638,14 +638,31 @@ class MarketPredictor:
             except Exception as e:
                 logger.error(f"Inference failed for {name}: {e}")
                 
-        # Calculate Ensemble Voter for live row
+        # Calculate Ensemble Voter for live row (Hardened Logic)
         if ensemble_votes:
             up_votes = sum(1 for v in ensemble_votes if v == 1)
             down_votes = len(ensemble_votes) - up_votes
             live_prediction = 1 if up_votes > down_votes else 0
             
-            avg_proba = np.mean(ensemble_probas, axis=0) if ensemble_probas else [0.5, 0.5]
-            live_confidence = float(np.max(avg_proba))
+            # Ensure ensemble_probas are handled as a 2D array [model_idx, class_idx]
+            if ensemble_probas:
+                # Convert list of arrays to a consistent 2D shape (N_models, 2)
+                probas_clean = []
+                for p in ensemble_probas:
+                    p_arr = np.array(p).flatten()
+                    if len(p_arr) == 2:
+                        probas_clean.append(p_arr)
+                    elif len(p_arr) == 1:
+                        # If single prob, assume it's P(Class 1) and create [1-p, p]
+                        probas_clean.append([float(1.0 - p_arr[0]), float(p_arr[0])])
+                
+                if probas_clean:
+                    avg_proba = np.mean(probas_clean, axis=0)
+                    live_confidence = float(np.clip(np.max(avg_proba), 0.0, 1.0))
+                else:
+                    live_confidence = 0.5
+            else:
+                live_confidence = 0.5
             
             live_results["Ensemble Voter"] = {
                 "prediction": live_prediction,

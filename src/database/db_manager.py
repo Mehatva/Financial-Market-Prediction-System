@@ -145,6 +145,34 @@ class DBManager:
             )
             return float(val) if val is not None else None
 
+    async def get_opening_balance(self, portfolio_type: str = "PAPER") -> float:
+        """Retrieves the opening net worth for THE CURRENT DAY for return calculations."""
+        async with self.pool.acquire() as conn:
+            today = get_now_ist().date()
+            # 1. Try to find the FIRST entry from TODAY (at or after 9:00 AM)
+            val = await conn.fetchval(
+                """
+                SELECT total_value FROM portfolio_history 
+                WHERE portfolio_type = $1 AND CAST(time AS DATE) = $2
+                ORDER BY time ASC LIMIT 1
+                """,
+                portfolio_type, today
+            )
+            
+            if val is not None:
+                return float(val)
+                
+            # 2. Fallback: Get the very last entry from any previous day
+            val = await conn.fetchval(
+                """
+                SELECT total_value FROM portfolio_history 
+                WHERE portfolio_type = $1 AND CAST(time AS DATE) < $2
+                ORDER BY time DESC LIMIT 1
+                """,
+                portfolio_type, today
+            )
+            return float(val) if val is not None else None
+
     async def get_latest_signal(self, symbol: str) -> dict:
         """Retrieves the latest signal for a given symbol."""
         try:
@@ -166,7 +194,7 @@ class DBManager:
             return None
 
     async def get_daily_stats(self, portfolio_type: str = "PAPER") -> dict:
-        """Calculates performance statistics for the current day."""
+        """Calculates performance statistics for the current day based on closed trades."""
         async with self.pool.acquire() as conn:
             today = get_now_ist().date()
             rows = await conn.fetch(
@@ -177,16 +205,20 @@ class DBManager:
                 portfolio_type, today
             )
             
-            wins = [r for r in rows if r['status'] == 'CLOSED' and (r['pnl_perc'] or 0) > 0]
-            losses = [r for r in rows if r['status'] == 'CLOSED' and (r['pnl_perc'] or 0) <= 0]
+            closed_trades = [r for r in rows if r['status'] == 'CLOSED']
+            wins = [r for r in closed_trades if (r['pnl_perc'] or 0) > 0]
+            losses = [r for r in closed_trades if (r['pnl_perc'] or 0) <= 0]
             
-            total_pnl_perc = sum([(r['pnl_perc'] or 0.0) for r in rows if r['status'] == 'CLOSED'])
+            # total_pnl_val is calculated from exit_price and entry_price * qty
+            # This is specifically for REALIZED profit
+            total_realized_pnl = sum([((r['exit_price'] - r['entry_price']) * r['qty']) for r in closed_trades if r['exit_price'] and r['entry_price']])
             
             return {
                 "trades_count": len(rows),
+                "closed_count": len(closed_trades),
                 "wins": len(wins),
                 "losses": len(losses),
-                "total_pnl_perc": total_pnl_perc
+                "total_pnl_val": total_realized_pnl
             }
 
     async def get_all_daily_trades(self):

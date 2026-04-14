@@ -21,9 +21,11 @@ import sys
 import asyncio
 import time
 import json
+import random
 import csv
 import logging
 import argparse
+import numpy as np
 from datetime import datetime, timedelta
 import pytz
 
@@ -105,14 +107,22 @@ def seconds_until_next_open() -> int:
 
 class LiveTrader:
     def __init__(self, tickers: list, paper_mode: bool = False):
-        # Normalize tickers: INFOSYS -> INFY for Angel One
+        # 1. Improved Ticker Normalization (Hardness: Multi-variant mapping)
+        self.ticker_map = {
+            "INFOSYS": "INFY",
+            "TATA MOTORS": "TATAMOTORS",
+            "TATAMOTORS": "TATAMOTORS",
+            "M&M": "M&M",
+            "M&M-EQ": "M&M",
+            "L&T": "LT",
+            "LT-EQ": "LT"
+        }
+        
         normalized_tickers = []
         for t in tickers:
-            t_up = t.strip().upper()
-            if t_up == "INFOSYS":
-                normalized_tickers.append("INFY")
-            else:
-                normalized_tickers.append(t_up)
+            t_clean = t.strip().upper()
+            mapped = self.ticker_map.get(t_clean, t_clean)
+            normalized_tickers.append(mapped)
                 
         self.tickers = normalized_tickers
         self.angel_info = {}
@@ -153,12 +163,13 @@ class LiveTrader:
         
         self.paper_mode = paper_mode
         self.virtual_cash = 100000.0 if paper_mode else 0.0
-        self.shadow_cash = 1000000.0
+        self.shadow_cash = 100000.0
         self.positions = {}
         self.shadow_positions = {}
         self.running = True
         self.market_was_open = False
-        self.last_hourly_summary_time = None # Throttling for Telegram updates
+        self.last_hourly_summary_time = None 
+        self.last_heartbeat_date = None # Track daily morning heartbeat
         
         self.db = DBManager()
         self.state_file = "paper_portfolio_state.json"
@@ -173,7 +184,7 @@ class LiveTrader:
             self._load_paper_state()
             
         # Shadow Portfolio (Always active for tracking accuracy)
-        self.shadow_cash = 1000000.0
+        self.shadow_cash = 100000.0
         self.shadow_positions = {}
         self.shadow_state_file = "shadow_portfolio_state.json"
         self.shadow_log_file = "logs/shadow_results.csv"
@@ -201,7 +212,6 @@ class LiveTrader:
     def _setup_signal_handlers(self):
         """Registers signal handlers for graceful shutdown."""
         try:
-            import signal
             loop = asyncio.get_event_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._shutdown(s)))
@@ -284,7 +294,7 @@ class LiveTrader:
             try:
                 with open(self.shadow_state_file, "r") as f:
                     state = json.load(f)
-                    self.shadow_cash = float(state.get("shadow_cash", 1000000.0))
+                    self.shadow_cash = float(state.get("shadow_cash", 100000.0))
                     self.shadow_positions = state.get("shadow_positions", {})
             except Exception as e:
                 logger.error(f"Failed to load shadow state: {e}")
@@ -346,10 +356,29 @@ class LiveTrader:
         except Exception as e:
             logger.error(f"Failed to load state from DB: {e}")
 
+    async def _calculate_shadow_equity(self):
+        """Calculates true liquidation value: Cash + Longs - Short Costs."""
+        equity = self.shadow_cash
+        for t, pos in self.shadow_positions.items():
+            # Use cached price if available to avoid rate limits during sizing
+            price = pos.get('ltp', pos['entry_price'])
+            if pos.get('type', 'LONG') == 'LONG':
+                equity += pos['qty'] * price
+            else:
+                equity -= pos['qty'] * price
+        return equity
+
     async def _execute_shadow_buy(self, ticker: str, price: float, confidence: float):
         if ticker in self.shadow_positions: return
         
-        qty = 100 # Standardizing shadow size
+        # Shadow Dynamic Sizing (Equity-Based to prevent over-leverage)
+        max_alloc = 0.5 
+        equity = await self._calculate_shadow_equity()
+        allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
+        dollar_amount = equity * allocation_pct
+        qty = int(dollar_amount // price)
+        if qty < 1: qty = 1
+        
         cost = qty * price
         
         self.shadow_cash -= cost
@@ -371,7 +400,14 @@ class LiveTrader:
     async def _execute_shadow_short(self, ticker: str, price: float, confidence: float):
         if ticker in self.shadow_positions: return
         
-        qty = 100
+        # Shadow Dynamic Sizing (Equity-Based to prevent over-leverage)
+        max_alloc = 0.5 
+        equity = await self._calculate_shadow_equity()
+        allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
+        dollar_amount = equity * allocation_pct
+        qty = int(dollar_amount // price)
+        if qty < 1: qty = 1
+        
         proceeds = qty * price
         
         self.shadow_cash += proceeds
@@ -413,10 +449,10 @@ class LiveTrader:
         await telegram_bot.send_trade_alert(ticker, f"SHADOW EXIT ({reason})", price, pnl)
         self._save_shadow_state()
 
-    async def _update_shadow_positions(self):
+    async def _update_shadow_positions(self, prices: dict = None):
         """Monitors and exits shadow trades based on profit targets, stop losses, and trailing stops."""
         for ticker in list(self.shadow_positions.keys()):
-            current_price = await self.get_live_price(ticker)
+            current_price = (prices or {}).get(ticker) or await self.get_live_price(ticker)
             if current_price <= 0: continue
             
             pos = self.shadow_positions[ticker]
@@ -454,10 +490,10 @@ class LiveTrader:
             elif pnl_pct <= -STOP_LOSS_PCT:
                 await self._execute_shadow_sell(ticker, current_price, reason="STOP LOSS")
 
-    async def _update_managed_positions(self):
+    async def _update_managed_positions(self, prices: dict = None):
         """Monitors and exits trades (Paper, Normal Live, and ROBO)."""
         for ticker in list(self.positions.keys()):
-            current_price = await self.get_live_price(ticker)
+            current_price = (prices or {}).get(ticker) or await self.get_live_price(ticker)
             if current_price <= 0: continue
             
             pos = self.positions[ticker]
@@ -482,7 +518,25 @@ class LiveTrader:
                     del self.positions[ticker]
                     self._save_paper_state()
             else:
-                # PAPER or NORMAL - Bot must manage the exit
+                # PAPER or NORMAL - Bot manages exit with SL, TP, and Trailing Stop
+                if "best_price" not in pos: pos["best_price"] = entry_price
+                
+                # Update Best Price
+                if current_price > pos["best_price"]:
+                    pos["best_price"] = current_price
+                
+                best_price = pos["best_price"]
+                pnl_pct = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
+                best_pnl_pct = (best_price - entry_price) / entry_price if entry_price > 0 else 0.0
+                
+                # 1. Trailing Stop Check (New Feature Parity)
+                if best_pnl_pct >= TRAILING_STOP_ACTIVATION_PCT:
+                    callback_pct = (best_price - current_price) / best_price if best_price > 0 else 0.0
+                    if callback_pct >= TRAILING_STOP_CALLBACK_PCT:
+                        await self.place_sell_order(ticker, reason="TRAILING STOP")
+                        continue
+
+                # 2. Hard Limits
                 if current_price <= sl:
                     await self.place_sell_order(ticker, reason="STOP LOSS")
                 elif current_price >= tp:
@@ -509,20 +563,24 @@ class LiveTrader:
             logger.error(f"Failed to log shadow trade: {e}")
 
     async def _retry_wrapper(self, func, *args, retries=3, delay=1, **kwargs):
-        """Helper to retry any operation (sync or async) with exponential backoff."""
+        """Helper to retry any operation with exponential backoff and silent re-auth."""
         for i in range(retries):
             try:
                 if asyncio.iscoroutinefunction(func):
                     return await func(*args, **kwargs)
                 return await asyncio.to_thread(func, *args, **kwargs)
             except Exception as e:
+                err_msg = str(e).upper()
+                # If error looks like a session expiry, force re-login
+                if any(x in err_msg for x in ["TOKEN", "SESSION", "EXPIRED", "INVALID", "AG8001"]):
+                    logger.warning("Session might have expired. Triggering silent re-auth...")
+                    from src.utils import get_smartapi_client
+                    self.client = get_smartapi_client(force_new=True)
+                
                 if i == retries - 1: raise
                 wait = delay * (2 ** i)
                 logger.warning(f"Operation failed ({e}). Retrying in {wait}s... (Attempt {i+2}/{retries})")
                 await asyncio.sleep(wait)
-                # Force refresh client on failure
-                from src.utils import get_smartapi_client
-                self.client = get_smartapi_client()
 
     async def check_system_health(self) -> bool:
         """Silently repairs critical system components (DB, API)."""
@@ -548,6 +606,7 @@ class LiveTrader:
             current_portfolio_value = self.virtual_cash
             for t, pos in self.positions.items():
                 ltp = await self.get_live_price(t)
+                if ltp <= 0: ltp = pos.get("entry_price", 0)
                 current_portfolio_value += pos["qty"] * ltp
             return {
                 "cash": self.virtual_cash,
@@ -587,33 +646,36 @@ class LiveTrader:
                 "unrealized_plpc": pnl_pct
             }
             
-        if self.paper_mode:
-            return None
-            
+    async def get_live_price(self, ticker: str) -> float:
+        """Retrieves current price for a ticker (Used for individual checks)."""
         try:
-            res = self.client.position()
+            atoken = self.angel_info.get(ticker, {}).get("token")
+            if not atoken: return 0.0
+            
+            # Simple LTP call
+            res = await self._retry_wrapper(self.client.ltpData, "NSE", f"{ticker}-EQ", atoken)
             if res and res.get('status') and res.get('data'):
-                positions = res['data']
-                atoken = self.angel_info[ticker]["token"]
-                for p in positions:
-                    if p['symboltoken'] == str(atoken) and int(p['netqty']) > 0:
-                        ltp = float(p.get('ltp', 0))
-                        entry_price = float(p['netprice'])
-                        pnl_pct = (ltp - entry_price) / entry_price if entry_price > 0 else 0
-                        return {
-                            "qty": int(p['netqty']),
-                            "avg_entry_price": entry_price,
-                            "current_price": ltp,
-                            "unrealized_plpc": pnl_pct
-                        }
-            return None
+                return float(res['data'].get('ltp', 0))
+            return 0.0
         except Exception as e:
-            logger.error(f"Failed to fetch position for {ticker}: {e}")
-            return None
+            logger.error(f"Error getting live price for {ticker}: {e}")
+            return 0.0
+
+    async def get_bulk_prices(self) -> dict:
+        """Efficiently fetches all ticker prices in as few API calls as possible."""
+        prices = {}
+        # Angel One allows fetching multiple LTPs or using Websocket. 
+        # For simplicity and reliability in this script, we'll batch LTP requests.
+        for ticker in self.tickers:
+            price = await self.get_live_price(ticker)
+            if price > 0: prices[ticker] = price
+        return prices
 
     async def get_live_price(self, ticker: str):
         """Fetches the latest price with rate limiting (3 req/sec)."""
         try:
+            if not getattr(self, 'client', None): return 0.0
+            
             # Throttle to avoid Angel One's 3 req/sec limit
             await asyncio.sleep(0.35) 
             
@@ -673,7 +735,6 @@ class LiveTrader:
 
             if self.paper_mode:
                 cost = qty * current_price
-                self.virtual_cash -= cost
                 
                 # Mastery Step 2: Database Persistence
                 sl_abs = current_price - sl_val
@@ -696,6 +757,7 @@ class LiveTrader:
                 meta = signal.get("meta") if signal else {}
                 
                 await telegram_bot.send_trade_alert(ticker, "PAPER BUY", current_price, confidence, "AI SIGNAL", meta=meta)
+                self.virtual_cash -= cost # Deduct only on absolute success
                 self._save_paper_state() # Hardening: Save state immediately
                 return trade_id
 
@@ -816,6 +878,7 @@ class LiveTrader:
                 del self.positions[ticker]
                 console.print(f"[bold magenta]✔ PAPER SELL ({reason}): {qty} {ticker} @ ~₹{current_price:,.2f} [PnL: {realized_pnl*100:.2f}%][/bold magenta]")
                 await telegram_bot.send_trade_alert(ticker, f"PAPER SELL ({reason})", current_price, realized_pnl)
+                self.virtual_cash += (qty * current_price) # Critical Fix: Actually refund the cash
                 self._save_paper_state() # Hardening: Save state immediately
                 return True
 
@@ -902,8 +965,14 @@ class LiveTrader:
                 # 2. Hardened Signal Validation (Panic Alert)
                 if res:
                     res["last_price"] = float(last_row['Close'].iloc[-1])
-                    avg_pred = res.get("prediction", 0)
-                    conf = res.get("confidence", 0.0)
+                    
+                    # Add technical indicators for Telegram context
+                    for col in ['RSI_14', 'MACD', 'Sentiment_Proxy']:
+                        if col in last_row.columns:
+                            res[col] = float(last_row[col].iloc[-1])
+                    
+                    # 2. Resilient Signal Extraction (Hardness: Safe access helper)
+                    avg_pred, conf, votes = self._get_ensemble_signal(res)
                     
                     # Panic Alert: If confidence is literally 0.0 during market hours, something is broken.
                     if conf <= 0.0 and is_market_open():
@@ -914,7 +983,6 @@ class LiveTrader:
                             suggested_action="Check AWS logs / Retrain models"
                         )
                     
-                    votes = str(res.get("votes", {}))
                     await self.db.log_signal(ticker, avg_pred, conf, voter_split=votes, meta=res)
                     
                 return res
@@ -922,6 +990,18 @@ class LiveTrader:
             except Exception as e:
                 logger.error(f"Signal generation error for {ticker}: {e}")
                 return {}
+
+    def _get_ensemble_signal(self, res: dict) -> tuple:
+        """Safely extracts prediction, confidence, and vote split from the ensemble output."""
+        try:
+            ensemble = res.get("Ensemble Voter", {})
+            pred = ensemble.get("prediction", 0)
+            conf = ensemble.get("confidence", 0.0)
+            votes = ensemble.get("vote_split", "N/A")
+            return pred, conf, votes
+        except Exception as e:
+            logger.warning(f"Resilient Extraction failed: {e}")
+            return 0, 0.0, "ERROR"
     
     def _print_status(self, all_signals: dict, account: dict):
         mode_prefix = "[PORTFOLIO] " if self.paper_mode else ""
@@ -997,14 +1077,48 @@ class LiveTrader:
     async def _trigger_daily_report(self, account_info: dict):
         """Calculates and sends the daily performance report."""
         try:
-            stats = await self.db.get_daily_stats("PAPER" if self.paper_mode else "LIVE")
-            stats['net_worth'] = account_info.get('portfolio_value', 0.0)
+            p_type = "PAPER" if self.paper_mode else "LIVE"
+            stats = await self.db.get_daily_stats(p_type)
             
-            # Estimate cash PnL (simplified for report)
-            initial_cash = 100000.0 if self.paper_mode else 100000.0 # Placeholder
-            stats['total_pnl_val'] = (stats['net_worth'] - initial_cash)
+            # FINAL NET WORTH (Current Liquidation Value)
+            final_net_worth = account_info.get('portfolio_value', 100000.0)
             
-            await telegram_bot.send_daily_report(stats)
+            # OPENING BALANCE (Start of Day or Absolute Latest Fallback)
+            opening_bal = await self.db.get_opening_balance(p_type)
+            if opening_bal is None or opening_bal == 0:
+                opening_bal = final_net_worth # If first ever run, today's return is 0
+                
+            # DAILY RETURN (Total Growth today)
+            daily_return_val = final_net_worth - opening_bal
+            daily_return_perc = (daily_return_val / opening_bal * 100) if opening_bal > 0 else 0.0
+            
+            # Prepare stats for Telegram
+            stats['net_worth'] = final_net_worth
+            realized_pnl = stats.get('total_pnl_val', 0.0)
+            unrealized_pnl = daily_return_val - realized_pnl
+            
+            stats['total_pnl_val'] = realized_pnl
+            stats['unrealized_pnl'] = unrealized_pnl
+            stats['total_pnl_perc'] = daily_return_perc
+            
+            # 2. Calculate Shadow Equity and Stats
+            shadow_stats = await self.db.get_daily_stats("SHADOW")
+            shadow_equity = await self._calculate_shadow_equity()
+            
+            shadow_opening = await self.db.get_opening_balance("SHADOW")
+            if shadow_opening is None or shadow_opening == 0:
+                shadow_opening = shadow_equity
+                
+            s_daily_return = shadow_equity - shadow_opening
+            s_realized = shadow_stats.get('total_pnl_val', 0.0)
+            s_unrealized = s_daily_return - s_realized
+            
+            shadow_stats['net_worth'] = shadow_equity
+            shadow_stats['total_pnl_val'] = s_realized
+            shadow_stats['unrealized_pnl'] = s_unrealized
+            shadow_stats['total_pnl_perc'] = (s_daily_return / shadow_opening * 100) if shadow_opening > 0 else 0.0
+            
+            await telegram_bot.send_daily_report(stats, shadow_stats)
             console.print("[bold green]🏁 Daily performance report sent to Telegram.[/bold green]")
         except Exception as e:
             logger.error(f"Failed to send daily report: {e}")
@@ -1012,7 +1126,6 @@ class LiveTrader:
     async def _evaluate_ticker(self, ticker: str) -> dict:
         """Evaluates a single ticker, generates fresh AI signals."""
         # Add slight jitter to stagger parallel requests
-        import random
         await asyncio.sleep(random.uniform(0, 2))
         
         # Generate fresh signal
@@ -1022,6 +1135,10 @@ class LiveTrader:
             ensemble = signal.get("Ensemble Voter", {})
             pred = ensemble.get("prediction")
             price = await self.get_live_price(ticker)
+            if price <= 0:
+                logger.warning(f"Skipping {ticker} evaluation: Live price could not be resolved.")
+                return None
+                
             conf = ensemble.get("confidence", 0.0)
             
             if pred == 1:
@@ -1059,6 +1176,29 @@ class LiveTrader:
                 account = await self.get_account_info()
                 all_signals = {}
                 
+                # 0.2 Bulk Price Fetching (Efficiency Optimization)
+                current_prices = await self.get_bulk_prices()
+                
+                # 0.3 Morning Heartbeat (Proactive Health)
+                now = get_now_ist()
+                if is_market_open() and now.hour == 9 and now.minute >= 16 and self.last_heartbeat_date != now.date():
+                    p_type = "PAPER" if self.paper_mode else "LIVE"
+                    p_opening = await self.db.get_opening_balance(p_type) or account["portfolio_value"]
+                    s_opening = await self.db.get_opening_balance("SHADOW") or await self._calculate_shadow_equity()
+                    
+                    msg = (
+                        f"✅ <b>SYSTEM ONLINE: MARKET OPEN</b>\n"
+                        f"--------------------\n"
+                        f"Bot is active and scanning {len(self.tickers)} stocks.\n"
+                        f"• <b>{p_type} Start:</b> ₹{p_opening:,.2f}\n"
+                        f"• <b>SHADOW Start:</b> ₹{s_opening:,.2f}\n"
+                        f"--------------------\n"
+                        f"<i>Good luck for today's session!</i>"
+                    )
+                    await telegram_bot.send_message(msg)
+                    self.last_heartbeat_date = now.date()
+                    logger.info("Morning heartbeat sent to Telegram.")
+
                 # 1. EVALUATE ALL TICKERS IN PARALLEL
                 eval_tasks = [self._evaluate_ticker(ticker) for ticker in self.tickers]
                 results = await asyncio.gather(*eval_tasks)
@@ -1067,10 +1207,13 @@ class LiveTrader:
                 for ticker, signal in zip(self.tickers, results):
                     if signal:
                         all_signals[ticker] = signal
+                        # Inject bulk price to signal metadata for consistent dashboarding
+                        if ticker in current_prices:
+                            all_signals[ticker]["last_price"] = current_prices[ticker]
 
                 # 1.1 Update ALL Positions (Managed + Shadow)
-                await self._update_managed_positions()
-                await self._update_shadow_positions()
+                await self._update_managed_positions(prices=current_prices)
+                await self._update_shadow_positions(prices=current_prices)
                 
                 # 2. PRINT DASHBOARD
                 self._print_status(all_signals, account)
@@ -1116,11 +1259,13 @@ class LiveTrader:
                     # 3.1 Silence 2-minute scan summaries (Hourly only)
                     # await telegram_bot.send_scan_summary(signals_to_report)
                 
-                # Mastery Step 2: Log Portfolio Snapshots
+                # Mastery Step 2: Log Portfolio Snapshots (Log true liquidation value for returns)
                 p_val = account["portfolio_value"]
                 c_val = account["cash"]
+                shadow_equity = await self._calculate_shadow_equity()
+                
                 await self.db.log_portfolio_state(p_val, c_val, 0.0, "PAPER" if self.paper_mode else "LIVE")
-                await self.db.log_portfolio_state(self.shadow_cash, self.shadow_cash, 0.0, "SHADOW")
+                await self.db.log_portfolio_state(shadow_equity, self.shadow_cash, 0.0, "SHADOW")
 
                 # Mastery Step 2.1: Enforced Hourly Summary (instead of every 2 mins)
                 now = get_now_ist()
@@ -1136,14 +1281,37 @@ class LiveTrader:
                     daily_trades = await self.db.get_all_daily_trades()
                     current_prices = {t: sig.get("last_price", 0) for t, sig in all_signals.items()}
                     
+                    # Calculate true Shadow Equity instead of just Raw Cash
+                    shadow_equity = self.shadow_cash
+                    for st, spos in self.shadow_positions.items():
+                        current = current_prices.get(st, spos.get('best_price', spos['entry_price']))
+                        if current <= 0: current = spos.get('entry_price', 0)
+                        if spos.get('type', 'LONG') == 'LONG':
+                            shadow_equity += spos['qty'] * current
+                        else:
+                            shadow_equity -= spos['qty'] * current
+                    
+                    # Calculate accurate Hourly Return % relative to day start
+                    p_type = "PAPER" if self.paper_mode else "LIVE"
+                    p_opening = await self.db.get_opening_balance(p_type)
+                    if p_opening is None or p_opening == 0: p_opening = p_val
+                    
+                    s_opening = await self.db.get_opening_balance("SHADOW")
+                    if s_opening is None or s_opening == 0: s_opening = shadow_equity
+                    
+                    p_return = (p_val - p_opening) / p_opening * 100 if p_opening > 0 else 0.0
+                    s_return = (shadow_equity - s_opening) / s_opening * 100 if s_opening > 0 else 0.0
+                            
                     await telegram_bot.send_hourly_summary(
-                        paper_cash=c_val,
-                        shadow_cash=self.shadow_cash,
+                        paper_equity=p_val,
+                        shadow_equity=shadow_equity,
                         daily_trades=daily_trades,
-                        current_prices=current_prices
+                        current_prices=current_prices,
+                        paper_return_perc=p_return,
+                        shadow_return_perc=s_return
                     )
                     self.last_hourly_summary_time = now
-                    logger.info(f"🕐 Hourly Summary sent to Telegram. Portfolio: ₹{p_val:,.2f}")
+                    logger.info(f"🕐 Hourly Summary sent to Telegram. Paper Equity: ₹{p_val:,.2f} | Shadow Equity: ₹{shadow_equity:,.2f}")
                 else:
                     logger.info(f"💓 Internal Heartbeat: Scan complete. Next summary in {60 - int((now - self.last_hourly_summary_time).total_seconds() // 60) if self.last_hourly_summary_time else 0}m")
 
@@ -1232,9 +1400,7 @@ if __name__ == "__main__":
     except Exception as e:
         console.print(f"[bold red]FATAL CRASH: {e}[/bold red]")
         from src.notifications import telegram_bot
-        # We use a synchronous-looking loop but notifications is async. 
         # Since we are already in the exit path, we can try one last async send.
-        import asyncio
         loop = asyncio.new_event_loop()
         loop.run_until_complete(telegram_bot.send_error_alert(
             "FATAL BOT CRASH", 

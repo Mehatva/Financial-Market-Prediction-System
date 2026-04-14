@@ -107,15 +107,26 @@ def get_token_info(symbol: str, exchange: str = "NSE") -> str:
         # Use EQ suffix for NSE stocks to avoid index confusion
         search_symbol = f"{symbol}-EQ" if (exchange == "NSE" and "-EQ" not in symbol and not symbol.endswith("NIFTY")) else symbol
                 
-        # First pass: try with search_symbol
+        # First pass: try with search_symbol (e.g. RELIANCE-EQ)
         for item in _TOKEN_CACHE:
             if item.get('exch_seg') == exchange and item.get('symbol') == search_symbol:
                 return item.get('token')
                 
-        # Second pass: Exact match if EQ trick failed
+        # Second pass: Exact match if EQ trick failed (e.g. NSE indices)
         for item in _TOKEN_CACHE:
             if item.get('exch_seg') == exchange and item.get('symbol') == symbol:
                 return item.get('token')
+        
+        # Third pass: Robust fuzzy match (Mastery Hardening)
+        # Some symbols might be named slightly differently (e.g. TATAMOTORS vs TATA MOTORS)
+        # We look for any symbol that starts with our ticker or is extremely similar.
+        clean_symbol = symbol.replace(" ", "").upper()
+        for item in _TOKEN_CACHE:
+            if item.get('exch_seg') == exchange:
+                item_symbol = item.get('symbol', '').replace("-EQ", "").replace(" ", "").upper()
+                if item_symbol == clean_symbol:
+                    logger.info(f"Fuzzy matched {symbol} to {item.get('symbol')} ({item.get('token')})")
+                    return item.get('token')
                     
         logger.warning(f"Could not find token for {symbol} on {exchange}.")
         return None

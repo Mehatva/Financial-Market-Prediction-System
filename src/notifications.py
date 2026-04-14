@@ -58,19 +58,30 @@ class TelegramHandler:
         if "LIVE" in side: tag = "✅ REAL"
         if "SHADOW" in side: tag = "👻 SHADOW"
         
+        is_exit = "SELL" in side or "EXIT" in side
+        label = "PnL" if is_exit else "AI Confidence"
+        val_str = f"{confidence*100:+.2f}%" if is_exit else f"{confidence*100:.1f}%"
+        
         msg = (
-            f"<b>{tag} TRADE: {side}</b>\n"
+            f"{emoji} <b>{tag} TRADE: {side}</b>\n"
             f"--------------------\n"
             f"<b>Stock:</b> <code>{ticker}</code>\n"
             f"<b>Price:</b> Rs.{price:.2f}\n"
-            f"<b>Confidence:</b> {confidence*100:.1f}%\n"
+            f"<b>{label}:</b> {val_str}\n"
         )
         
         if meta:
-            msg += f"<b>Indicators:</b>\n"
-            if 'RSI_14' in meta: msg += f"• RSI: {meta['RSI_14']:.1f}\n"
-            if 'MACD' in meta: msg += f"• MACD: {'POS' if meta['MACD'] > 0 else 'NEG'}\n"
-            if 'Sentiment_Proxy' in meta: msg += f"• Sentiment: {meta['Sentiment_Proxy']:.2f}\n"
+            # Check if we have ANY indicators in meta
+            indicators = []
+            if 'RSI_14' in meta: indicators.append(f"• RSI: {meta['RSI_14']:.1f}")
+            if 'MACD' in meta: 
+                macd_val = meta['MACD']
+                macd_label = "BULLISH" if macd_val > 0 else "BEARISH"
+                indicators.append(f"• MACD: {macd_label} ({macd_val:+.2f})")
+            if 'Sentiment_Proxy' in meta: indicators.append(f"• Sentiment: {meta['Sentiment_Proxy']:+.2f}")
+            
+            if indicators:
+                msg += f"<b>Indicators:</b>\n" + "\n".join(indicators) + "\n"
 
         if reason:
             msg += f"\n<b>Strategy:</b> <i>{reason}</i>\n"
@@ -106,23 +117,39 @@ class TelegramHandler:
         msg += f"\n📅 <i>{get_now_ist().strftime('%Y-%m-%d %H:%M')}</i>"
         return await self.send_message(msg)
 
-    async def send_daily_report(self, summary: dict):
-        """Sends a professional end-of-day summary report."""
+    async def send_daily_report(self, summary: dict, shadow_summary: dict = None):
+        """Sends a professional end-of-day summary report including Paper and Shadow tracks."""
         pnl_val = summary.get('total_pnl_val', 0.0)
         pnl_perc = summary.get('total_pnl_perc', 0.0)
         pnl_emoji = "💰" if pnl_perc >= 0 else "📉"
         
         msg = (
-            f"🏁 <b>MARKET CLOSED: DAILY PERFORMANCE</b>\n"
+            f"🏁 <b>MARKET CLOSED: PERFORMANCE REPORT</b>\n"
             f"--------------------\n"
-            f"<b>Trades Today:</b> {summary.get('trades_count', 0)}\n"
-            f"<b>Wins/Losses:</b> {summary.get('wins', 0)}W | {summary.get('losses', 0)}L\n"
-            f"<b>Net Profit/Loss:</b> Rs.{pnl_val:,.2f}\n"
-            f"<b>Total Return:</b> {pnl_emoji} {pnl_perc:+.2f}%\n\n"
-            f"<b>Final Net Worth:</b> Rs.{summary.get('net_worth', 0.0):,.2f}\n"
+            f"<b>🧪 PAPER PORTFOLIO</b>\n"
+            f"• <b>Daily Return:</b> {pnl_emoji} {pnl_perc:+.2f}%\n"
+            f"• <b>Realized P&L:</b> ₹{pnl_val:,.2f}\n"
+            f"• <b>Unrealized P&L:</b> ₹{summary.get('unrealized_pnl', 0.0):,.2f}\n"
+            f"• <b>Final Net Worth:</b> ₹{summary.get('net_worth', 0.0):,.2f}\n"
+            f"• <b>Activity:</b> {summary.get('closed_count', 0)} Trades ({summary.get('wins', 0)}W | {summary.get('losses', 0)}L)\n"
             f"--------------------\n"
-            f"<i>Everything is perfectly synced. Bot will resume at market open.</i>\n"
         )
+        
+        if shadow_summary:
+            spnl_val = shadow_summary.get('total_pnl_val', 0.0)
+            spnl_perc = shadow_summary.get('total_pnl_perc', 0.0)
+            spnl_emoji = "💰" if spnl_perc >= 0 else "📉"
+            msg += (
+                f"<b>👻 SHADOW PORTFOLIO</b>\n"
+                f"• <b>Daily Return:</b> {spnl_emoji} {spnl_perc:+.2f}%\n"
+                f"• <b>Realized P&L:</b> ₹{spnl_val:,.2f}\n"
+                f"• <b>Unrealized P&L:</b> ₹{shadow_summary.get('unrealized_pnl', 0.0):,.2f}\n"
+                f"• <b>Final Net Worth:</b> ₹{shadow_summary.get('net_worth', 0.0):,.2f}\n"
+                f"• <b>Activity:</b> {shadow_summary.get('closed_count', 0)} Trades ({shadow_summary.get('wins', 0)}W | {shadow_summary.get('losses', 0)}L)\n"
+                f"--------------------\n"
+            )
+            
+        msg += f"<i>Stats are based on closed positions today. Bot will resume at next market open.</i>\n"
         return await self.send_message(msg)
 
     async def send_scan_summary(self, signals_found: list, suppress_empty: bool = True):
@@ -140,7 +167,7 @@ class TelegramHandler:
         msg += "\n<i>Check logs for full reasoning depth.</i>"
         return await self.send_message(msg)
 
-    async def send_hourly_summary(self, paper_cash: float, shadow_cash: float, daily_trades: list, current_prices: dict):
+    async def send_hourly_summary(self, paper_equity: float, shadow_equity: float, daily_trades: list, current_prices: dict, paper_return_perc: float = 0.0, shadow_return_perc: float = 0.0):
         """Sends a high-level hourly progress update with segmented performance tables."""
         paper_trades = [t for t in daily_trades if t['portfolio_type'] == 'PAPER']
         shadow_trades = [t for t in daily_trades if t['portfolio_type'] == 'SHADOW']
@@ -154,19 +181,16 @@ class TelegramHandler:
         wins = [t for t in total_closed if (t['pnl_perc'] or 0) > 0]
         win_rate = (len(wins) / len(total_closed) * 100) if total_closed else 0
         
-        # Market Context (Simple average relative move of watchlist)
-        moves = []
-        for t in current_prices:
-            # Note: This is an hourly proxy, real trend needs opening price comparison
-            moves.append(0) # Placeholder for now
-            
+        paper_trend = "🔼" if paper_return_perc >= 0 else "🔽"
+        shadow_trend = "🔼" if shadow_return_perc >= 0 else "🔽"
+        
         msg = (
             f"🕚 <b>HOURLY SYSTEM UPDATE</b>\n"
             f"--------------------\n"
             f"💰 <b>PORTFOLIO HEALTH</b>\n"
-            f"• <b>Paper Cash:</b> Rs.{paper_cash:,.2f}\n"
-            f"• <b>Shadow Cash:</b> Rs.{shadow_cash:,.2f}\n"
-            f"• <b>Total Invested Today:</b> Rs.{paper_invested + shadow_invested:,.2f}\n"
+            f"• <b>Paper Net Worth:</b> ₹{paper_equity:,.2f} ({paper_trend} {paper_return_perc:+.2f}%)\n"
+            f"• <b>Shadow Net Worth:</b> ₹{shadow_equity:,.2f} ({shadow_trend} {shadow_return_perc:+.2f}%)\n"
+            f"• <b>Total Invested Today:</b> ₹{paper_invested + shadow_invested:,.2f}\n"
             f"• <b>Today's Win Rate:</b> {win_rate:.1f}%\n"
             f"--------------------\n"
         )
@@ -197,7 +221,7 @@ class TelegramHandler:
                     exit_p = t.get('exit_price', 0)
                     pnl = t.get('pnl_perc', 0) * 100
                     trend = "✅" if pnl >= 0 else "❌"
-                    msg += f"• <code>{stock}</code>: {side} (CLOSED @ {exit_p:.1f}) {trend} ({pnl:+.2f}%)\n"
+                    msg += f"• <code>{stock}</code>: {side} (CLOSED @ ₹{exit_p:.1f}) {trend} ({pnl:+.2f}%)\n"
             msg += "\n"
 
         msg += f"🕒 <i>Next update in 60 minutes.</i>"
