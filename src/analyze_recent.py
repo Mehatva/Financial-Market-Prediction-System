@@ -22,7 +22,7 @@ async def analyze_recent():
         # 1. Trade Volume and Success
         since = datetime.now() - timedelta(hours=48)
         trades = await conn.fetch("""
-            SELECT portfolio_type, side, status, pnl_perc, entry_time, exit_time, symbol
+            SELECT portfolio_type, type, status, pnl_perc, entry_time, exit_time, symbol
             FROM trades t
             JOIN tickers tk ON t.ticker_id = tk.id
             WHERE entry_time >= $1 OR exit_time >= $1
