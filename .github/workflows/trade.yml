@@ -2,10 +2,10 @@ name: India Market Bot
 
 on:
   schedule:
-    # 9:15 AM to 3:30 PM IST (03:45 AM to 10:00 AM UTC)
-    # This runs every 15 minutes starting from 9:15 AM IST.
-    - cron: '45 3 * * 1-5'
-    - cron: '*/15 4,5,6,7,8,9 * * 1-5'
+    # 9:15 AM to 3:30 PM IST (03:45 AM to 09:45 AM UTC)
+    # The bot will execute precisely at 45 minutes past the hour.
+    # Monday through Friday.
+    - cron: '45 3-9 * * 1-5'
   workflow_dispatch: # Allows you to trigger it manually anytime!
 
 jobs:
@@ -16,46 +16,42 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v3
 
       - name: Setup Python
         uses: actions/setup-python@v4
         with:
           python-version: '3.9'
-          cache: 'pip' # caching pip dependencies for faster runs
 
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install smartapi-python pyotp
+
+      - name: Inject Angel One Secrets
+        run: |
+          echo "ANGEL_API_KEY=${{ secrets.ANGEL_API_KEY }}" > .env
+          echo "ANGEL_CLIENT_CODE=${{ secrets.ANGEL_CLIENT_CODE }}" >> .env
+          echo "ANGEL_PASSWORD=${{ secrets.ANGEL_PASSWORD }}" >> .env
+          echo "ANGEL_TOTP_SECRET=${{ secrets.ANGEL_TOTP_SECRET }}" >> .env
 
       - name: Run Paper Trading Bot
-        env:
-          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
-          ANGEL_CLIENT_CODE: ${{ secrets.ANGEL_CLIENT_CODE }}
-          ANGEL_PASSWORD: ${{ secrets.ANGEL_PASSWORD }}
-          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
-          PYTHONPATH: .
         run: |
-          # Scanning the agreed Top 5 Nifty Stocks for Day 2 with 15m frequency
-          python src/live_trader.py --tickers "RELIANCE,HDFCBANK,TCS,ICICIBANK,INFY" --paper --cron --frequency 15
+          export PYTHONPATH=.
+          # Replace RELIANCE with any ticker you want to test
+          python src/live_trader.py --tickers RELIANCE --paper --cron
           
       - name: Commit and Push State & Logs
         run: |
           git config --global user.name "MarketBot-Action"
           git config --global user.email "bot@github.action"
-          # Ensure we have the latest state before pushing (prevents conflicts)
-          git pull origin main --rebase
-          # Stage the new portfolio-wide files
-          git add paper_portfolio_state.json || true
-          git add paper_portfolio_trades.csv || true
-          git add shadow_portfolio_state.json || true
-          git add logs/ || true
+          git add paper_state_*.json paper_trades_log_*.csv || true
           
-          # Only commit/push if there are actually changes to save
+          # Check if there are any changes to commit before executing git commit
           if ! git diff --staged --quiet; then
-            git commit -m "Update paper trading portfolio 🤖 [skip ci]"
-            git push origin main
+            git commit -m "Update paper trading state 🤖 [skip ci]"
+            git push
           else
-            echo "No portfolio changes to commit."
+            echo "No trade actions or state changes to commit."
           fi
