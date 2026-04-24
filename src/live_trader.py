@@ -629,14 +629,14 @@ class LiveTrader:
                 df_raw = await asyncio.to_thread(fetch_stock_data, ticker, period=period, interval=self.interval)
                 if df_raw.empty: return {}
                 sentiment = await asyncio.to_thread(fetch_news_sentiment, ticker)
-                df_features = await asyncio.to_thread(add_features, df_raw, current_sentiment=sentiment, timeframe="hourly", training=False)
+                df_features = await asyncio.to_thread(add_features, df_raw, current_sentiment=sentiment, timeframe="hourly")
                 if df_features.empty: return {}
                 
                 if not self._models_loaded:
                     async with self.model_lock:
                         if not self._models_loaded:
                             df_train_raw = await asyncio.to_thread(fetch_stock_data, ticker, period="365d", interval=self.interval)
-                            df_train_features = await asyncio.to_thread(add_features, df_train_raw, current_sentiment=sentiment, timeframe="hourly", training=True)
+                            df_train_features = await asyncio.to_thread(add_features, df_train_raw, current_sentiment=sentiment, timeframe="hourly")
                             if len(df_train_features) > 100:
                                 await asyncio.to_thread(self.predictor.train_models, df_train_features)
                                 await asyncio.to_thread(self.predictor.save_models, self.models_dir)
