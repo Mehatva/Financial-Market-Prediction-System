@@ -635,12 +635,15 @@ class LiveTrader:
                 if not self._models_loaded:
                     async with self.model_lock:
                         if not self._models_loaded:
-                            df_train_raw = await asyncio.to_thread(fetch_stock_data, ticker, period="365d", interval=self.interval)
-                            df_train_features = await asyncio.to_thread(add_features, df_train_raw, current_sentiment=sentiment, timeframe="hourly")
+                            # Train on DAILY data for a full year of usable rows
+                            # (15m data is capped at 60d by yfinance and loses most rows to rolling windows)
+                            df_train_raw = await asyncio.to_thread(fetch_stock_data, ticker, period="365d", interval="1d")
+                            df_train_features = await asyncio.to_thread(add_features, df_train_raw, current_sentiment=sentiment, timeframe="daily")
                             if len(df_train_features) > 100:
                                 await asyncio.to_thread(self.predictor.train_models, df_train_features)
                                 await asyncio.to_thread(self.predictor.save_models, self.models_dir)
                                 self._models_loaded = True
+                                logger.info(f"✔ Models trained on {len(df_train_features)} daily rows for {ticker}")
                     
                 last_row = df_features.tail(1).copy()
                 res = await asyncio.to_thread(self.predictor.infer_live, last_row)
