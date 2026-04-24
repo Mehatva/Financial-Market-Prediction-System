@@ -1,17 +1,21 @@
-venv/
+# Python
 __pycache__/
-*.pyc
-.DS_Store
-.env*
-# logs/
-src/data_cache/OpenAPIScripMaster.json
+*.py[cod]
+*.pyo
+venv/
+*.egg-info/
+dist/
+build/
+
+# Environment variables (NEVER commit API keys!)
+.env
+
+# Model artifacts (large files)
 models/
-postgres_data/
-*.json
-*.csv
+*.pkl
+*.pt
 *.png
-!README.md
-!requirements.txt
-!best_params.json
-!docker-compose*.yml
-!config/*.json
+
+# Data cache
+data/
+*.csv

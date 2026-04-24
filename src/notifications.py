@@ -20,6 +20,7 @@ class TelegramHandler:
             logger.warning("Telegram Bot Token or Chat ID not found in .env. Alerts will be disabled.")
         
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        self._error_cooldowns = {}  # Cache to deduplicate error alerts
 
     async def send_message(self, text: str, parse_mode: str = "HTML") -> bool:
         """Sends a message to the configured Telegram chat with HTML fallback."""
@@ -227,8 +228,16 @@ class TelegramHandler:
         msg += f"🕒 <i>Next update in 60 minutes.</i>"
         return await self.send_message(msg)
 
-    async def send_error_alert(self, error_type: str, details: str, suggested_action: str = "Check logs"):
-        """Sends a prominent error alert with actionable details."""
+    async def send_error_alert(self, error_type: str, details: str, suggested_action: str = "Check logs", cooldown_seconds: int = 3600):
+        """Sends a prominent error alert with actionable details and cooldown logic."""
+        now = datetime.now()
+        
+        # Deduplication logic to prevent spam
+        last_sent = self._error_cooldowns.get(error_type)
+        if last_sent and (now - last_sent).total_seconds() < cooldown_seconds:
+            logger.info(f"Muting repetitive error alert: {error_type}")
+            return True
+            
         msg = (
             f"⚠️ <b>BOT SYSTEM ALERT: {error_type}</b>\n"
             f"--------------------\n"
@@ -237,7 +246,12 @@ class TelegramHandler:
             f"--------------------\n"
             f"🕒 <i>Time: {get_now_ist().strftime('%H:%M:%S')}</i>"
         )
-        return await self.send_message(msg)
+        
+        success = await self.send_message(msg)
+        if success:
+            self._error_cooldowns[error_type] = now
+            
+        return success
 
 # Singleton instance
 telegram_bot = TelegramHandler()

@@ -1,6 +1,9 @@
 import pandas as pd
 import numpy as np
 import logging
+import torch
+import torch.nn as nn
+import torch.optim as optim
 import joblib
 import os
 from sklearn.model_selection import TimeSeriesSplit
@@ -8,31 +11,26 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.metrics import accuracy_score
 from sklearn.preprocessing import StandardScaler
-# Lazy imports for Torch models performed within classes to save memory
+from torch.utils.data import DataLoader, TensorDataset
+from candle_cnn import CandleCNNClassifier, build_image_dataset
 
 logger = logging.getLogger(__name__)
 
-class LSTMModel: # We will define this when needed or just use a placeholder here if not skip_dl
-    pass
+class LSTMModel(nn.Module):
+    def __init__(self, input_size, hidden_size=64, num_layers=2):
+        super(LSTMModel, self).__init__()
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.2)
+        self.fc = nn.Linear(hidden_size, 1)
+
+    def forward(self, x):
+        # x shape: (batch_size, sequence_length, features)
+        out, _ = self.lstm(x)
+        out = out[:, -1, :] # Get the last sequence output
+        out = self.fc(out)
+        return out
 
 class PyTorchLSTMClassifier:
     def __init__(self, input_size=None, sequence_length=10, epochs=20, lr=0.001):
-        import torch
-        import torch.nn as nn
-        
-        class _LSTMModel(nn.Module):
-            def __init__(self, input_size, hidden_size=64, num_layers=2):
-                super(_LSTMModel, self).__init__()
-                self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.2)
-                self.fc = nn.Linear(hidden_size, 1)
-
-            def forward(self, x):
-                out, _ = self.lstm(x)
-                out = out[:, -1, :] 
-                out = self.fc(out)
-                return out
-
-        self.model_class = _LSTMModel
         self.input_size = input_size
         self.sequence_length = sequence_length
         self.epochs = epochs
@@ -42,8 +40,8 @@ class PyTorchLSTMClassifier:
 
     def _init_model(self, x_shape):
         if self.model is None:
-            input_dim = x_shape[2] 
-            self.model = self.model_class(input_dim)
+            input_dim = x_shape[2] # (batch, seq, feature)
+            self.model = LSTMModel(input_dim)
             self.model.to(self.device)
 
     def _create_sequences(self, X, y):
@@ -96,10 +94,12 @@ class PyTorchLSTMClassifier:
         torch.save(self.model.state_dict(), path)
 
     def load(self, path: str):
-        import torch
+        # We need to load state dict but we must instantiate model first.
+        # It's tricky because input_size is unknown until fit(), but for loading we can infer from state_dict.
         state_dict = torch.load(path, map_location=self.device, weights_only=True)
+        # Infer input size from lstm.weight_ih_l0
         in_dim = state_dict['lstm.weight_ih_l0'].shape[1]
-        self.model = self.model_class(in_dim)
+        self.model = LSTMModel(in_dim)
         self.model.to(self.device)
         self.model.load_state_dict(state_dict)
         self.model.eval()
@@ -165,13 +165,11 @@ class MarketPredictor:
                 max_depth=params.get("cgbm_max_depth", None),
                 random_state=42
             ),
-            "Candle CNN": None, # Will instantiate below if not skip_dl
+            "Candle CNN": CandleCNNClassifier(epochs=15, lr=0.001),
         }
         
-        if not params.get("skip_dl", False):
-            from candle_cnn import CandleCNNClassifier
-            self.models["Candle CNN"] = CandleCNNClassifier(epochs=15, lr=0.001)
-        else:
+        # Supercharges Optuna ML tuning by skipping Deep Learning network training
+        if params.get("skip_dl", False):
             self.models.pop("LSTM Neural Net", None)
             self.models.pop("Candle CNN", None)
             
@@ -181,7 +179,7 @@ class MarketPredictor:
             "Gradient Boosting", "Candle Pattern GBM"
         ]
         # Confidence threshold: only count predictions where P(class) >= this
-        self.confidence_threshold = params.get("threshold", 0.65)
+        self.confidence_threshold = 0.65
 
     def save_models(self, dir_path: str):
         """Saves all models and the scaler to the specified directory."""
@@ -446,16 +444,16 @@ class MarketPredictor:
         # Scale features
         X_scaled = self.scaler.fit_transform(X)
         
-        # Pattern features mapping for GBM (Force array to avoid warnings)
+        # Candles pattern features mapping for GBM
         bullish_patterns = ['Pat_Hammer', 'Pat_BullishEngulfing', 'Pat_MorningStar']
         bearish_patterns = ['Pat_ShootingStar', 'Pat_BearishEngulfing', 'Pat_EveningStar']
         neutral_patterns = ['Pat_Doji', 'Pat_SpinningTop']
         pattern_cols = [col for col in X.columns if col in bullish_patterns + bearish_patterns + neutral_patterns]
-        X_pat = X[pattern_cols].values if pattern_cols else X_scaled
+        X_pat = X[pattern_cols] if pattern_cols else X_scaled
         
         # Train on everything EXCEPT the last row
         X_train = X_scaled[:-1]
-        X_train_pat = X_pat[:-1]
+        X_train_pat = X_pat.iloc[:-1] if isinstance(X_pat, pd.DataFrame) else X_pat[:-1]
         y_train = y.iloc[:-1]
         
         # The row we want to predict
@@ -571,8 +569,8 @@ class MarketPredictor:
         X = data.drop(columns=['Next_Day_Return', 'Target', 'Date', 'Datetime'], errors='ignore')
         X = X.select_dtypes(include=[np.number]).astype(np.float32)
         
-        # Consistency: Always transform as values to avoid feature name mismatch warnings
-        X_scaled = self.scaler.transform(X.values if hasattr(X, 'values') else X)
+        # Scale features
+        X_scaled = self.scaler.transform(X)
         
         # Pattern features mapping
         bullish_patterns = ['Pat_Hammer', 'Pat_BullishEngulfing', 'Pat_MorningStar']
@@ -638,31 +636,14 @@ class MarketPredictor:
             except Exception as e:
                 logger.error(f"Inference failed for {name}: {e}")
                 
-        # Calculate Ensemble Voter for live row (Hardened Logic)
+        # Calculate Ensemble Voter for live row
         if ensemble_votes:
             up_votes = sum(1 for v in ensemble_votes if v == 1)
             down_votes = len(ensemble_votes) - up_votes
             live_prediction = 1 if up_votes > down_votes else 0
             
-            # Ensure ensemble_probas are handled as a 2D array [model_idx, class_idx]
-            if ensemble_probas:
-                # Convert list of arrays to a consistent 2D shape (N_models, 2)
-                probas_clean = []
-                for p in ensemble_probas:
-                    p_arr = np.array(p).flatten()
-                    if len(p_arr) == 2:
-                        probas_clean.append(p_arr)
-                    elif len(p_arr) == 1:
-                        # If single prob, assume it's P(Class 1) and create [1-p, p]
-                        probas_clean.append([float(1.0 - p_arr[0]), float(p_arr[0])])
-                
-                if probas_clean:
-                    avg_proba = np.mean(probas_clean, axis=0)
-                    live_confidence = float(np.clip(np.max(avg_proba), 0.0, 1.0))
-                else:
-                    live_confidence = 0.5
-            else:
-                live_confidence = 0.5
+            avg_proba = np.mean(ensemble_probas, axis=0) if ensemble_probas else [0.5, 0.5]
+            live_confidence = float(np.max(avg_proba))
             
             live_results["Ensemble Voter"] = {
                 "prediction": live_prediction,

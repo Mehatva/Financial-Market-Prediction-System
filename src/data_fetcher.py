@@ -7,13 +7,7 @@ import pytz
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 from SmartApi import SmartConnect
 
-from src.utils import get_smartapi_client, get_token_info, get_now_ist, _API_LOCK
-import time
-
-# Resolve Mac-specific segmentation faults for scientific libraries
-os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
-os.environ['OMP_NUM_THREADS'] = '1'
-os.environ['MKL_NUM_THREADS'] = '1'
+from src.utils import get_smartapi_client, get_token_info
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -21,27 +15,21 @@ logger = logging.getLogger(__name__)
 CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data_cache')
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-# Global VADER Analyzer singleton
-_VADER_ANALYZER = None
-
 def fetch_news_sentiment(ticker: str) -> float:
     """Fetches recent news for a ticker using yfinance and calculates average sentiment"""
     logger.info(f"Fetching recent news sentiment for {ticker}...")
-    global _VADER_ANALYZER
     try:
         stock = yf.Ticker(ticker)
         news = stock.news
         if not news:
             return 0.0
             
-        if _VADER_ANALYZER is None:
-            _VADER_ANALYZER = SentimentIntensityAnalyzer()
-            
+        analyzer = SentimentIntensityAnalyzer()
         compound_scores = []
         for item in news:
             title = item.get('title', '')
             if title:
-                score = _VADER_ANALYZER.polarity_scores(title)['compound']
+                score = analyzer.polarity_scores(title)['compound']
                 compound_scores.append(score)
         
         avg_sentiment = sum(compound_scores) / len(compound_scores) if compound_scores else 0.0
@@ -64,7 +52,7 @@ def _map_interval(interval: str) -> str:
 
 def _parse_period_to_dates(period: str):
     """Map yfinance period like '60d' to fromdate and todate."""
-    now = get_now_ist()
+    now = datetime.now()
     days = 60
     if period.endswith('d'):
         days = int(period.replace('d', ''))
@@ -110,10 +98,7 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h") -> 
     
     df_new = pd.DataFrame()
     try:
-        with _API_LOCK:
-            response = client.getCandleData(request_params)
-            time.sleep(0.2) # Extra buffer for rate limit safety
-            
+        response = client.getCandleData(request_params)
         if response and response.get('status') and response.get('data'):
             data = response['data']
             # Data format: [timestamp, open, high, low, close, volume]
@@ -132,68 +117,42 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h") -> 
     if df_new.empty:
         return df_new
         
-    # Standardize features for model compatibility (yfinance adds these by default)
-    df_new['Dividends'] = 0.0
-    df_new['Stock Splits'] = 0.0
+    # Fetch Market Context (VIX & SPY) using yfinance since they are international indices
+    logger.info("Fetching market context data using yfinance...")
+    is_indian = True  # We are assuming NSE for this bot
+    vix_ticker = "^INDIAVIX" if is_indian else "^VIX"
+    index_ticker = "^NSEI" if is_indian else "SPY"
     
-    # Fetch Market Context (VIX & Nifty) using SmartAPI for zero-latency
-    logger.info("Fetching market context data using SmartAPI (Zero-Latency)...")
-    
-    context_assets = {
-        "VIX_Close": {"symbol": "India VIX", "token": "99926017"},
-        "SPY_Close": {"symbol": "Nifty 50", "token": "99926000"} # Using Nifty 50 as the direct local index
-    }
-    
-    for col_name, info in context_assets.items():
-        try:
-            ctx_params = {
-                "exchange": "NSE",
-                "symboltoken": info["token"],
-                "interval": angel_interval,
-                "fromdate": from_date_str,
-                "todate": to_date_str
-            }
-            with _API_LOCK:
-                res = client.getCandleData(ctx_params)
-                time.sleep(0.2)
-                
-            if res and res.get('status') and res.get('data'):
-                ctx_df = pd.DataFrame(res['data'], columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
-                ctx_df['Datetime'] = pd.to_datetime(ctx_df['Datetime'], utc=True)
-                ctx_df.set_index('Datetime', inplace=True)
-                
-                # Take only the Close column
-                ctx_close = ctx_df[['Close']].rename(columns={'Close': f"{col_name}_Val"})
-                
-                # Merge into main df
-                df_new = pd.merge_asof(
-                    df_new.sort_index(), 
-                    ctx_close.sort_index(), 
-                    left_index=True, 
-                    right_index=True, 
-                    direction='backward', 
-                    tolerance=pd.Timedelta('1d')
-                )
-                
-                # Rename to final column names and calculate returns for SPY (Index)
-                df_new[col_name] = df_new[f"{col_name}_Val"]
-                if col_name == "SPY_Close":
-                    df_new['SPY_Return'] = df_new[col_name].pct_change().fillna(0.0)
-                
-                # Cleanup temporary column
-                df_new.drop(columns=[f"{col_name}_Val"], inplace=True)
-            else:
-                logger.warning(f"SmartAPI failed to fetch {info['symbol']}. Defaulting to 0.0.")
-                df_new[col_name] = 0.0
-                if col_name == "SPY_Close": df_new['SPY_Return'] = 0.0
-        except Exception as e:
-            logger.error(f"Error merging SmartAPI context data for {info['symbol']}: {e}")
-            df_new[col_name] = 0.0
-            if col_name == "SPY_Close": df_new['SPY_Return'] = 0.0
-
-    df_new['VIX_Close'] = df_new['VIX_Close'].ffill().fillna(0.0)
-    df_new['SPY_Close'] = df_new['SPY_Close'].ffill().fillna(0.0)
-    df_new['SPY_Return'] = df_new['SPY_Return'].fillna(0.0)
+    try:
+        vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
+        spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
+        
+        if not vix.empty:
+            if vix.index.tz is None: vix.index = vix.index.tz_localize('UTC')
+            else: vix.index = vix.index.tz_convert('UTC')
+            vix_close = vix[['Close']].rename(columns={'Close': 'VIX_Close'})
+            df_new = pd.merge_asof(df_new, vix_close, left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('4h'))
+        else:
+            df_new['VIX_Close'] = pd.NA
+            
+        if not spy.empty:
+            if spy.index.tz is None: spy.index = spy.index.tz_localize('UTC')
+            else: spy.index = spy.index.tz_convert('UTC')
+            spy_data = spy[['Close']].rename(columns={'Close': 'SPY_Close'})
+            spy_data['SPY_Return'] = spy_data['SPY_Close'].pct_change()
+            df_new = pd.merge_asof(df_new, spy_data, left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('4h'))
+        else:
+            df_new['SPY_Close'] = pd.NA
+            df_new['SPY_Return'] = 0.0
+            
+        df_new['VIX_Close'] = df_new['VIX_Close'].ffill().bfill()
+        df_new['SPY_Close'] = df_new['SPY_Close'].ffill().bfill()
+        df_new['SPY_Return'] = df_new['SPY_Return'].fillna(0.0)
+    except Exception as e:
+        logger.error(f"Error merging yfinance context data: {e}. Returning bare df.")
+        df_new['VIX_Close'] = 0.0
+        df_new['SPY_Close'] = 0.0
+        df_new['SPY_Return'] = 0.0
         
     # Reset index to match previous behavior
     df = df_new.reset_index()
