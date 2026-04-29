@@ -34,27 +34,30 @@ def get_market_start_time(date_obj=None):
         date_obj = get_now_ist()
     return date_obj.replace(hour=9, minute=15, second=0, microsecond=0)
 
-def is_market_holiday():
+def is_market_holiday(date_obj=None):
     """
-    Checks if today is an NSE market holiday (2024-2025).
+    Checks if a given date (default today) is an NSE market holiday (2024-2026).
     """
-    now = get_now_ist()
+    if date_obj is None:
+        date_obj = get_now_ist()
+    
     # Weekends
-    if now.weekday() >= 5: 
+    if date_obj.weekday() >= 5: 
         return True
     
-    # 2024-2025 NSE Holidays (Sample list, can be expanded)
+    # 2024-2026 NSE Holidays
     holidays = [
         "2026-01-26", # Republic Day
         "2026-03-24", # Holi
-        "2026-03-29", # Good Friday
-        "2026-04-11", # Eid
+        "2026-03-30", # Id-ul-Fitr (Estimated)
+        "2026-04-14", # Ambedkar Jayanti
         "2026-05-01", # Maharashtra Day
         "2026-08-15", # Independence Day
         "2026-10-02", # Gandhi Jayanti
+        "2026-10-21", # Dussehra
         "2026-12-25", # Christmas
     ]
-    return now.strftime("%Y-%m-%d") in holidays
+    return date_obj.strftime("%Y-%m-%d") in holidays
 
 def is_market_open() -> bool:
     """Checks if the Indian stock market (NSE) is currently open."""
@@ -71,20 +74,19 @@ def is_market_open() -> bool:
 def seconds_until_next_open() -> int:
     """Calculates seconds until the next 9:15 AM IST market open."""
     now_et = get_now_ist()
-    days_ahead = 0
     candidate = now_et
-    while True:
-        if days_ahead > 0:
-            candidate += timedelta(days=1)
-        days_ahead += 1
+    
+    # If it's already after 9:15 AM, start looking from tomorrow
+    if now_et.hour > 9 or (now_et.hour == 9 and now_et.minute >= 15):
+        candidate += timedelta(days=1)
         
-        # Check if candidate day is a holiday
-        # Temporarily create a mock of candidate to check holiday
-        if candidate.weekday() < 5:
+    while True:
+        if not is_market_holiday(candidate):
             next_open = candidate.replace(hour=9, minute=15, second=0, microsecond=0)
             if next_open > now_et:
                 break
-        if days_ahead > 10: # Safety break
+        candidate += timedelta(days=1)
+        if (candidate - now_et).days > 10: # Safety break
             break
             
     diff = (next_open - now_et).total_seconds()
