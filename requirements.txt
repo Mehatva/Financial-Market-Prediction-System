@@ -9,3 +9,15 @@ beautifulsoup4
 requests
 matplotlib
 Pillow
+python-dotenv
+smartapi-python
+pyotp
+sqlalchemy
+psycopg2-binary
+rich
+pytz
+asyncpg
+curl_cffi
+logzero
+websocket-client
+httpx

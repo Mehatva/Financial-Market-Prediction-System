@@ -18,7 +18,8 @@ def compute_rsi(data: pd.Series, window: int = 14) -> pd.Series:
     return 100.0 - (100.0 / (1.0 + rs))
 
 def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
-                 move_threshold: float = 0.005, timeframe: str = "daily") -> pd.DataFrame:
+                 move_threshold: float = 0.005, timeframe: str = "daily",
+                 is_live: bool = False) -> pd.DataFrame:
     """
     Adds advanced technical indicator features and the target variable to the DataFrame.
 
@@ -29,6 +30,7 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
         timeframe: 'daily' (default) or 'hourly'. Controls rolling window sizes so that
                    indicators represent the same real-world duration regardless of bar size.
                    Hourly multiplier = 6.5 trading hours per day ≈ 7x daily windows.
+        is_live: If True, does not drop the last `horizon` rows (needed for live prediction).
     """
     logger.info(f"Starting feature engineering for timeframe='{timeframe}'...")
     data = df.copy()
@@ -93,6 +95,21 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     # 6. Candlestick Pattern Features (rule-based)
     data = add_candle_pattern_features(data)
 
+    # 7. MARKET REGIME DETECTION (Volatility Percentile)
+    # Calculate a rolling 100-day (approx 4 months) volatility percentile
+    vol_window = 100 * W
+    data['Vol_100'] = data['Daily_Return'].rolling(window=vol_window).std()
+    
+    # We use a rolling rank to get the percentile
+    data['Vol_Percentile'] = data['Vol_100'].rolling(window=vol_window * 2).apply(
+        lambda x: pd.Series(x).rank(pct=True).iloc[-1] if len(x) > 0 else 0.5
+    ).fillna(0.5) # Fallback to 50th percentile if data is short
+    
+    # Define Regime: 0: Low Vol, 1: Normal, 2: High Vol
+    data['Market_Regime'] = 1 # Default Normal
+    data.loc[data['Vol_Percentile'] < 0.25, 'Market_Regime'] = 0 # Low Vol
+    data.loc[data['Vol_Percentile'] > 0.75, 'Market_Regime'] = 2 # High Vol
+
     # ── TRIPLE BARRIER TARGET VARIABLE ───────────────────────────────────────
     # Instead of noisy next-bar returns, we predict if a profit target is hit 
     # before a stop loss within a specific time horizon.
@@ -119,8 +136,15 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     profit_first = profit_any & (~stop_any | (profit_hit_step < stop_hit_step))
     data['Target'] = profit_first.astype(int)
     
-    # We must drop the last `horizon` rows because their outcome is fully unknown
-    data = data.iloc[:-horizon].copy()
+    # ── LIVE vs TRAINING DATA HANDLING ───────────────────────────────────────
+    if is_live:
+        # For live prediction, we need the latest rows even if their future outcome
+        # (Target) is unknown. We fill Target with 0 to prevent dropna() from killing it.
+        data['Target'] = data['Target'].fillna(0)
+    else:
+        # For training/backtesting, we must drop the last `horizon` rows because 
+        # their outcome is unknown (Target would be bias-polluted or inaccurate).
+        data = data.iloc[:-horizon].copy()
 
     # Drop NaN rows from rolling windows / lags
     initial_rows = len(data)

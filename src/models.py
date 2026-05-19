@@ -132,7 +132,8 @@ class MarketPredictor:
             'SMA_20', 'SMA_50', 'EMA_20', 'Volatility_20', 
             'BB_Upper', 'BB_Lower', 'ROC_10', 'Daily_Return', 'Volume',
             'ATR_14', 'RSI_14', 'MACD', 'MACD_Signal', 
-            'Lag_Return_1', 'Lag_Return_2', 'Lag_Return_3', 'Sentiment_Proxy'
+            'Lag_Return_1', 'Lag_Return_2', 'Lag_Return_3', 'Sentiment_Proxy',
+            'Vol_Percentile', 'Market_Regime'
         ]
 
         # Pattern feature columns (dynamically populated after feature engineering)
@@ -179,7 +180,7 @@ class MarketPredictor:
             "Gradient Boosting", "Candle Pattern GBM"
         ]
         # Confidence threshold: only count predictions where P(class) >= this
-        self.confidence_threshold = 0.65
+        self.confidence_threshold = 0.75
 
     def save_models(self, dir_path: str):
         """Saves all models and the scaler to the specified directory."""
@@ -554,10 +555,14 @@ class MarketPredictor:
                 model.fit(X_scaled, y)
         logger.info("Finished training all models.")
 
-    def infer_live(self, df: pd.DataFrame) -> dict:
+    def infer_live(self, df: pd.DataFrame, weights: dict = None) -> dict:
         """
         Runs inference only on the very last row of the provided DataFrame.
         Assumes models are already trained and loaded.
+        
+        Args:
+            df: DataFrame containing the latest features.
+            weights: Optional dict of model weights {name: weight}.
         """
         data = df.copy().dropna()
         if len(data) < 1:
@@ -612,7 +617,11 @@ class MarketPredictor:
                         pred = 0
                     conf = 0.5
                 else:
-                    X_te = X_live_pat if name == "Candle Pattern GBM" else X_live
+                    # [FIX] Wrap numpy array in DataFrame to maintain feature names and suppress warnings
+                    X_te_raw = X_live_pat if name == "Candle Pattern GBM" else X_live
+                    feature_names = pattern_cols if name == "Candle Pattern GBM" else X.columns
+                    X_te = pd.DataFrame(X_te_raw, columns=feature_names)
+                    
                     pred = model.predict(X_te)[0]
                     # Get confidence
                     if hasattr(model, "predict_proba"):
@@ -636,20 +645,51 @@ class MarketPredictor:
             except Exception as e:
                 logger.error(f"Inference failed for {name}: {e}")
                 
-        # Calculate Ensemble Voter for live row
+        # Calculate Ensemble Voter for live row (Weighted if weights provided)
         if ensemble_votes:
-            up_votes = sum(1 for v in ensemble_votes if v == 1)
-            down_votes = len(ensemble_votes) - up_votes
-            live_prediction = 1 if up_votes > down_votes else 0
-            
-            avg_proba = np.mean(ensemble_probas, axis=0) if ensemble_probas else [0.5, 0.5]
-            live_confidence = float(np.max(avg_proba))
+            if weights:
+                # Weighted Majority Vote
+                total_weight = 0
+                weighted_sum = 0
+                up_votes = 0
+                down_votes = 0
+                for i, name in enumerate(self.proba_model_names):
+                    if i < len(ensemble_votes):
+                        w = weights.get(name, 1.0)
+                        v = ensemble_votes[i]
+                        weighted_sum += v * w
+                        total_weight += w
+                        if v == 1: up_votes += 1
+                        else: down_votes += 1
+                
+                live_prediction = 1 if (weighted_sum / total_weight) >= 0.5 else 0
+                
+                # Weighted Confidence
+                weighted_conf_sum = 0
+                for i, name in enumerate(self.proba_model_names):
+                    if i < len(ensemble_probas):
+                        w = weights.get(name, 1.0)
+                        weighted_conf_sum += np.max(ensemble_probas[i]) * w
+                live_confidence = float(weighted_conf_sum / total_weight)
+            else:
+                # Simple Majority vote (Legacy)
+                up_votes = sum(1 for v in ensemble_votes if v == 1)
+                down_votes = len(ensemble_votes) - up_votes
+                live_prediction = 1 if up_votes > down_votes else 0
+                
+                # Average probability
+                avg_proba = np.mean(ensemble_probas, axis=0) if ensemble_probas else [0.5, 0.5]
+                live_confidence = float(np.max(avg_proba))
             
             live_results["Ensemble Voter"] = {
                 "prediction": live_prediction,
                 "confidence": live_confidence,
                 "is_confident": live_confidence >= self.confidence_threshold,
-                "vote_split": f"{up_votes} UP / {down_votes} DOWN"
+                "vote_split": f"{up_votes} UP / {down_votes} DOWN" if not weights else "Weighted Decision"
             }
             
+            # [NEW] Attach the raw feature row for the trader to use (e.g. ATR for stops)
+            if not X.empty:
+                live_results["meta"] = X.iloc[-1].to_dict()
+                
         return live_results

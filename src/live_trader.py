@@ -41,8 +41,9 @@ from src.database.db_manager import DBManager
 from src.notifications import telegram_bot
 from src.utils import (
     get_smartapi_client, get_token_info, get_now_ist, 
-    is_market_open, seconds_until_next_open
+    is_market_open, seconds_until_next_open, IST, is_market_holiday
 )
+from src.analysis.charges import calculate_indian_equity_charges, get_net_proceeds
 
 load_dotenv()
 
@@ -65,9 +66,10 @@ DEFAULT_CHECK_INTERVAL_SECONDS = 120  # 2 minutes
 POSITION_PCT = 0.95
 PROFIT_TARGET_PCT = 0.015
 STOP_LOSS_PCT = 0.015
-TRAILING_STOP_ACTIVATION_PCT = 0.010
-TRAILING_STOP_CALLBACK_PCT = 0.005
+TRAILING_STOP_ACTIVATION_PCT = 0.0040  # Activate at +0.40% (covers transaction costs)
+TRAILING_STOP_CALLBACK_PCT = 0.0020    # 0.20% callback (tightens once green)
 MAX_DAILY_DRAWDOWN_PCT = 0.05
+LEVERAGE = 3 # 3x Intraday Leverage
 
 ET_TZ = pytz.timezone("Asia/Kolkata")
 
@@ -77,6 +79,7 @@ class LiveTrader:
             "INFOSYS": "INFY",
             "TATA MOTORS": "TATAMOTORS",
             "TATAMOTORS": "TATAMOTORS",
+            "TTM": "TATAMOTORS",
             "M&M": "M&M",
             "M&M-EQ": "M&M",
             "L&T": "LT",
@@ -92,6 +95,10 @@ class LiveTrader:
         self.tickers = normalized_tickers
         self.angel_info = {}
         self.interval = "15m"
+        self.last_heartbeat_date = None
+        self.last_reset_date = None
+        self.last_hourly_summary_time = None
+        self.last_exit_times = {} # {ticker: datetime}
         self.check_interval = DEFAULT_CHECK_INTERVAL_SECONDS
         
         for t in self.tickers:
@@ -137,6 +144,7 @@ class LiveTrader:
         self.last_hourly_summary_time = None 
         self.last_heartbeat_date = None
         self.opening_balance = None
+        self.shadow_opening_balance = None
         self.circuit_broken_date = None
         
         self.db = DBManager()
@@ -146,10 +154,6 @@ class LiveTrader:
         self.shadow_log_file = "logs/shadow_results.csv"
         os.makedirs("logs", exist_ok=True)
         
-        self._load_shadow_state()
-        if self.paper_mode:
-            self._load_paper_state()
-            
         self.semaphore = asyncio.Semaphore(1)
         self.model_lock = asyncio.Lock()
         self.shutdown_event = asyncio.Event()
@@ -209,42 +213,26 @@ class LiveTrader:
             except Exception as e:
                 logger.error(f"Failed to load paper state: {e}")
                 
-    def _save_paper_state(self):
-        try:
-            state = {
-                "virtual_cash": self.virtual_cash,
-                "positions": self.positions,
-                "last_checked": get_now_ist().strftime("%Y-%m-%d %H:%M:%S %Z")
-            }
-            with open(self.state_file, "w") as f:
-                json.dump(state, f, indent=4)
-        except Exception as e:
-            logger.error(f"Failed to save paper state: {e}")
+    async def _save_paper_state(self):
+        """Portfolio state is logged to DB every loop, so this is now redundant but kept for API compatibility."""
+        pass
 
-    def _load_shadow_state(self):
-        if os.path.exists(self.shadow_state_file):
-            try:
-                with open(self.shadow_state_file, "r") as f:
-                    state = json.load(f)
-                    self.shadow_cash = float(state.get("shadow_cash", 100000.0))
-                    self.shadow_positions = state.get("shadow_positions", {})
-            except Exception as e:
-                logger.error(f"Failed to load shadow state: {e}")
-                
-    def _save_shadow_state(self):
-        try:
-            state = {
-                "shadow_cash": self.shadow_cash,
-                "shadow_positions": self.shadow_positions,
-                "last_updated": get_now_ist().strftime("%Y-%m-%d %H:%M:%S %Z")
-            }
-            with open(self.shadow_state_file, "w") as f:
-                json.dump(state, f, indent=4)
-        except Exception as e:
-            logger.error(f"Failed to save shadow state: {e}")
+    async def _save_shadow_state(self):
+        """Portfolio state is logged to DB every loop, so this is now redundant but kept for API compatibility."""
+        pass
 
     async def _load_states_from_db(self):
         try:
+            # Load Ticker Tokens from DB (Manual Override)
+            db_tickers = await self.db.get_all_tickers()
+            for t_info in db_tickers:
+                symbol = t_info['symbol']
+                token = t_info['token']
+                if symbol in self.tickers and token:
+                    asym = f"{symbol}-EQ" if not symbol.endswith("-EQ") else symbol
+                    self.angel_info[symbol] = {"symbol": asym, "token": token}
+                    logger.info(f"DB SYNC: Loaded {symbol} token {token} from database.")
+
             paper_bal = await self.db.get_latest_balance("PAPER")
             if paper_bal is not None:
                 self.virtual_cash = paper_bal
@@ -254,14 +242,19 @@ class LiveTrader:
             paper_trades = await self.db.get_active_trades("PAPER")
             self.positions = {}
             for t in paper_trades:
-                self.positions[t['symbol']] = {
+                sym = t['symbol']
+                if sym in self.positions:
+                    logger.warning(f"⚠️ Multiple active PAPER positions found for {sym}! Using latest.")
+                self.positions[sym] = {
                     "id": t['id'],
                     "qty": t['qty'],
                     "entry_price": t['entry_price'],
                     "type": t['type'],
                     "sl": t['stop_loss'],
                     "tp": t['take_profit'],
-                    "entry_time": t['entry_time']
+                    "entry_time": t['entry_time'],
+                    "entry_charges": t.get('entry_charges', 0),
+                    "best_price": t['best_price'] if t.get('best_price') is not None else t['entry_price']
                 }
             
             shadow_bal = await self.db.get_latest_balance("SHADOW")
@@ -273,40 +266,60 @@ class LiveTrader:
             shadow_trades = await self.db.get_active_trades("SHADOW")
             self.shadow_positions = {}
             for t in shadow_trades:
-                self.shadow_positions[t['symbol']] = {
+                sym = t['symbol']
+                if sym in self.shadow_positions:
+                    logger.warning(f"⚠️ Multiple active SHADOW positions found for {sym}! Using latest.")
+                self.shadow_positions[sym] = {
                     "id": t['id'],
                     "qty": t['qty'],
                     "entry_price": t['entry_price'],
                     "type": t['type'],
-                    "best_price": t['entry_price']
+                    "entry_time": t['entry_time'],
+                    "entry_charges": t.get('entry_charges', 0),
+                    "best_price": t.get('best_price', t['entry_price'])
                 }
             
-            console.print(f"[green]✔ Recovery Complete: Loaded {len(self.positions)} Paper and {len(self.shadow_positions)} Shadow positions from DB.[/green]")
+            logger.info(f"✔ Recovery Complete: Loaded {len(self.positions)} Paper and {len(self.shadow_positions)} Shadow positions from DB.")
+            if self.shadow_positions:
+                logger.info(f"Open Shadow Tickers: {list(self.shadow_positions.keys())}")
         except Exception as e:
             logger.error(f"Failed to load state from DB: {e}")
 
     async def _calculate_shadow_equity(self):
         equity = self.shadow_cash
         for t, pos in self.shadow_positions.items():
-            price = pos.get('ltp', pos['entry_price'])
+            # Robust price fetching: Never use 0.0 if we have an entry price
+            price = pos.get('ltp')
+            if not price or price <= 0:
+                price = pos['entry_price']
+                
+            qty = pos['qty']
+            entry_val = pos['entry_price'] * qty
+            margin_blocked = entry_val / LEVERAGE
+            
             if pos.get('type', 'LONG') == 'LONG':
-                equity += pos['qty'] * price
+                net_val = get_net_proceeds(qty, price, side="SELL", is_intraday=True)
+                # Liquidation value = Cash back after covering debt (Value - Borrowed)
+                equity += (net_val - (entry_val - margin_blocked))
             else:
-                equity -= pos['qty'] * price
+                net_cost_to_cover = get_net_proceeds(qty, price, side="BUY", is_intraday=True)
+                # Liquidation value = Margin back + (Entry_Value - Cost_to_Cover)
+                equity += (margin_blocked + (entry_val - net_cost_to_cover))
         return equity
 
     async def _execute_shadow_buy(self, ticker: str, price: float, confidence: float):
         if ticker in self.shadow_positions: return
-        max_alloc = 0.5 
+        max_alloc = 0.25 
         equity = await self._calculate_shadow_equity()
         allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
-        dollar_amount = equity * allocation_pct
+        dollar_amount = (equity * LEVERAGE) * allocation_pct
         qty = int(dollar_amount // price)
         if qty < 1: qty = 1
         
-        cost = qty * price
-        self.shadow_cash -= cost
-        trade_id = await self.db.save_trade(ticker, "LONG", price, qty, "SHADOW")
+        res = calculate_indian_equity_charges(qty, price, "BUY", True)
+        margin_required = (qty * price) / LEVERAGE
+        self.shadow_cash -= (margin_required + res["total"])
+        trade_id = await self.db.save_trade(ticker, "LONG", price, qty, "SHADOW", entry_charges=res["total"])
         
         self.shadow_positions[ticker] = {
             "id": trade_id,
@@ -319,20 +332,21 @@ class LiveTrader:
         }
         console.print(f"[bold cyan]👻 SHADOW BUY [LONG] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold cyan]")
         await telegram_bot.send_trade_alert(ticker, "SHADOW BUY", price, confidence, "AI SIGNAL")
-        self._save_shadow_state()
+        await self._save_shadow_state()
 
     async def _execute_shadow_short(self, ticker: str, price: float, confidence: float):
         if ticker in self.shadow_positions: return
-        max_alloc = 0.5 
+        max_alloc = 0.25 
         equity = await self._calculate_shadow_equity()
         allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
-        dollar_amount = equity * allocation_pct
+        dollar_amount = (equity * LEVERAGE) * allocation_pct
         qty = int(dollar_amount // price)
         if qty < 1: qty = 1
         
-        proceeds = qty * price
-        self.shadow_cash += proceeds
-        trade_id = await self.db.save_trade(ticker, "SHORT", price, qty, "SHADOW")
+        res = calculate_indian_equity_charges(qty, price, "SELL", True)
+        margin_required = (qty * price) / LEVERAGE
+        self.shadow_cash -= (margin_required + res["total"])
+        trade_id = await self.db.save_trade(ticker, "SHORT", price, qty, "SHADOW", entry_charges=res["total"])
         
         self.shadow_positions[ticker] = {
             "id": trade_id,
@@ -345,7 +359,7 @@ class LiveTrader:
         }
         console.print(f"[bold red]👻 SHADOW SHORT [SHORT] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold red]")
         await telegram_bot.send_trade_alert(ticker, "SHADOW SHORT", price, confidence, "AI SIGNAL")
-        self._save_shadow_state()
+        await self._save_shadow_state()
 
     async def _execute_shadow_sell(self, ticker: str, price: float, reason: str = "SIGNAL"):
         pos = self.shadow_positions.get(ticker)
@@ -353,21 +367,39 @@ class LiveTrader:
         
         qty = pos["qty"]
         pos_type = pos.get("type", "LONG")
+        entry_price = pos["entry_price"]
         
         if pos_type == "LONG":
-            proceeds = qty * price
-            pnl = (price - pos["entry_price"]) / pos["entry_price"] if pos["entry_price"] > 0 else 0.0
-            self.shadow_cash += proceeds
-        else:
-            cost = qty * price
-            pnl = (pos["entry_price"] - price) / pos["entry_price"] if pos["entry_price"] > 0 else 0.0
-            self.shadow_cash -= cost
+            pnl = (price - entry_price) / entry_price if entry_price > 0 else 0.0
+            res = calculate_indian_equity_charges(qty, price, "SELL", True)
             
-        await self.db.close_trade(pos["id"], price, pnl)
+            # 1. Calculate Debt (the other 2/3 of entry value that wasn't margin)
+            margin_blocked = (qty * entry_price) / LEVERAGE
+            debt = (qty * entry_price) - margin_blocked
+            
+            # 2. Add net proceeds minus debt to cash
+            # Cash back = (Sell_Value - Exit_Charges) - Debt
+            self.shadow_cash += ((qty * price - res["total"]) - debt)
+            net_pnl_val = (qty * price - res["total"]) - (qty * entry_price + pos.get("entry_charges", 0))
+        else:
+            # 1. Release Margin
+            margin_blocked = (qty * entry_price) / LEVERAGE
+            self.shadow_cash += margin_blocked
+            # 2. Add Net PnL (Short: (Entry_Value - Exit_Value) - Exit_Charges)
+            res = calculate_indian_equity_charges(qty, price, "BUY", True)
+            pnl = (entry_price - price) / entry_price if entry_price > 0 else 0.0
+            net_pnl = (qty * (entry_price - price)) - res["total"]
+            self.shadow_cash += net_pnl
+            net_pnl_val = net_pnl - pos.get("entry_charges", 0)
+            
+        await self.db.close_trade(pos["id"], price, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
         del self.shadow_positions[ticker]
+        self.last_exit_times[ticker] = get_now_ist()
+        await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
+        
         console.print(f"[bold yellow]👻 SHADOW EXIT {ticker} at ₹{price:.2f} | PnL: {pnl*100:.2f}% | Reason: {reason}[/bold yellow]")
         await telegram_bot.send_trade_alert(ticker, f"SHADOW EXIT ({reason})", price, pnl)
-        self._save_shadow_state()
+        await self._save_shadow_state()
 
     async def _update_shadow_positions(self, prices: dict = None):
         for ticker in list(self.shadow_positions.keys()):
@@ -377,14 +409,18 @@ class LiveTrader:
             pos = self.shadow_positions[ticker]
             pos['ltp'] = current_price
             entry_price = pos["entry_price"]
-            if "best_price" not in pos: pos["best_price"] = entry_price
+            if pos.get("best_price") is None: pos["best_price"] = entry_price
             best_price = pos["best_price"]
             pos_type = pos.get("type", "LONG")
             
             if pos_type == "LONG":
-                if current_price > best_price: pos["best_price"] = current_price
+                if current_price > best_price: 
+                    pos["best_price"] = current_price
+                    await self.db.update_best_price(pos["id"], current_price)
             else:
-                if current_price < best_price: pos["best_price"] = current_price
+                if current_price < best_price: 
+                    pos["best_price"] = current_price
+                    await self.db.update_best_price(pos["id"], current_price)
             
             best_price = pos["best_price"]
             pnl_pct = (current_price - entry_price) / entry_price if entry_price > 0 and pos_type == "LONG" else (entry_price - current_price) / entry_price if entry_price > 0 else 0.0
@@ -422,12 +458,17 @@ class LiveTrader:
                 conf = sig.get("confidence", 0.0)
                 pred = sig.get("prediction")
                 
-                # ASYMMETRIC FLIP: Exit if opposite signal is > 55%
-                if (pos_type == "LONG" and pred == 0 and conf >= 0.55) or \
-                   (pos_type == "SHORT" and pred == 1 and conf >= 0.55):
-                    logger.info(f"🔄 ASYMMETRIC FLIP triggered for {ticker} (Conf: {conf*100:.1f}%)")
-                    await self.place_exit_order(ticker, reason="SIGNAL FLIP")
-                    continue
+                # ASYMMETRIC FLIP: Exit if opposite signal is > 75%
+                if (pos_type == "LONG" and pred == 0 and conf >= 0.75) or \
+                   (pos_type == "SHORT" and pred == 1 and conf >= 0.75):
+                    # Only flip if we have covered transaction costs (+0.40% floor)
+                    pnl_raw = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
+                    if pnl_raw >= 0.0040:
+                        logger.info(f"🔄 ASYMMETRIC FLIP triggered for {ticker} (Conf: {conf*100:.1f}%, PnL: {pnl_raw*100:.2f}%)")
+                        await self.place_exit_order(ticker, reason="SIGNAL FLIP")
+                        continue
+                    else:
+                        logger.info(f"⏳ SIGNAL FLIP suppressed for {ticker} (PnL {pnl_raw*100:.2f}% < 0.40% floor)")
             
             if variety == "ROBO":
                 is_sl = (current_price <= sl) if pos_type == "LONG" else (current_price >= sl)
@@ -442,15 +483,19 @@ class LiveTrader:
                     del self.positions[ticker]
                     self._save_paper_state()
             else:
-                if "best_price" not in pos: pos["best_price"] = entry_price
+                if pos.get("best_price") is None: pos["best_price"] = entry_price
                 if pos_type == "LONG":
-                    if current_price > pos["best_price"]: pos["best_price"] = current_price
+                    if current_price > pos["best_price"]: 
+                        pos["best_price"] = current_price
+                        await self.db.update_best_price(pos["id"], current_price)
                     pnl_pct = (current_price - entry_price) / entry_price
                     best_pnl_pct = (pos["best_price"] - entry_price) / entry_price
                     is_sl = (current_price <= sl)
                     is_tp = (current_price >= tp)
                 else: # SHORT
-                    if current_price < pos["best_price"]: pos["best_price"] = current_price
+                    if current_price < pos["best_price"]: 
+                        pos["best_price"] = current_price
+                        await self.db.update_best_price(pos["id"], current_price)
                     pnl_pct = (entry_price - current_price) / entry_price
                     best_pnl_pct = (entry_price - pos["best_price"]) / entry_price
                     is_sl = (current_price >= sl)
@@ -458,9 +503,13 @@ class LiveTrader:
                 
                 best_price = pos["best_price"]
                 
+                # ─── DYNAMIC TRAILING STOP ───
+                # Once we are in profit by 0.40% (covers charges), we trail tightly
                 if best_pnl_pct >= TRAILING_STOP_ACTIVATION_PCT:
+                    # Callback is 0.20% from the PEAK
                     callback_pct = abs(best_price - current_price) / best_price if best_price > 0 else 0.0
                     if callback_pct >= TRAILING_STOP_CALLBACK_PCT:
+                        logger.info(f"🛡️ TRAILING STOP triggered for {ticker} (Peak PnL: {best_pnl_pct*100:.2f}%, Current: {pnl_pct*100:.2f}%)")
                         await self.place_exit_order(ticker, reason="TRAILING STOP")
                         continue
 
@@ -498,21 +547,30 @@ class LiveTrader:
             logger.error(f"Self-heal monitor failed: {e}")
             return False
 
-    async def get_account_info(self):
+    async def get_account_info(self, prices: dict = None):
         if self.paper_mode:
-            current_portfolio_value = self.virtual_cash
-            for t, pos in self.positions.items():
-                ltp = await self.get_live_price(t)
-                if ltp <= 0: ltp = pos.get("entry_price", 0)
-                # For SHORT, equity is Cash - Current Value to Cover
-                if pos.get("type") == "SHORT":
-                    current_portfolio_value -= pos["qty"] * ltp
+            # Equity = Free Cash + Sum(Liquidation Value of Positions)
+            equity = self.virtual_cash
+            
+            for ticker, pos in self.positions.items():
+                ltp = (prices or {}).get(ticker) or await self.get_live_price(ticker)
+                if ltp <= 0: ltp = pos['entry_price']
+                
+                qty = pos['qty']
+                entry_val = pos['entry_price'] * qty
+                margin_blocked = entry_val / LEVERAGE
+                
+                if pos['type'] == "LONG":
+                    net_val = get_net_proceeds(qty, ltp, side="SELL", is_intraday=True)
+                    equity += (net_val - (entry_val - margin_blocked))
                 else:
-                    current_portfolio_value += pos["qty"] * ltp
+                    net_cost_to_cover = get_net_proceeds(qty, ltp, side="BUY", is_intraday=True)
+                    equity += (margin_blocked + (entry_val - net_cost_to_cover))
+                    
             return {
                 "cash": self.virtual_cash,
-                "buying_power": self.virtual_cash,
-                "portfolio_value": current_portfolio_value
+                "buying_power": max(0, self.virtual_cash * LEVERAGE),
+                "portfolio_value": equity
             }
         try:
             rms = self.client.rmsLimit()
@@ -590,43 +648,58 @@ class LiveTrader:
                     
             account = await self.get_account_info()
             available_cash = account["buying_power"]
-            max_alloc = 0.5 
+            max_alloc = 0.25 
             allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
             dollar_amount = available_cash * allocation_pct
             qty = int(dollar_amount // current_price)
             if qty < 1: return None
             
-            sq_off_val = round(max(0.05, round((current_price * PROFIT_TARGET_PCT) / 0.05) * 0.05), 2)
-            sl_val = round(max(0.05, round((current_price * STOP_LOSS_PCT) / 0.05) * 0.05), 2)
+            # --- DYNAMIC SL/TP CALCULATION ---
+            # Default to fixed %
+            sl_val = current_price * STOP_LOSS_PCT
+            tp_val = current_price * PROFIT_TARGET_PCT
+            
+            # Use ATR if available for volatility-adjusted stop
+            signal = await self.db.get_latest_signal(ticker)
+            meta = signal.get("meta") if (signal and signal.get("meta")) else None
+            
+            if meta and "ATR_14" in meta:
+                atr = float(meta["ATR_14"])
+                # We use 2.0 * ATR for a balanced stop (approx 2 standard deviations)
+                # Cap the SL between 0.75% and 2.5% to avoid extremes
+                dynamic_sl = atr * 2.0
+                min_sl = current_price * 0.0075
+                max_sl = current_price * 0.025
+                sl_val = max(min_sl, min(max_sl, dynamic_sl))
+                logger.info(f"🛡️ Volatility-Adjusted SL for {ticker}: ₹{sl_val:.2f} ({sl_val/current_price*100:.2f}% | 2xATR: ₹{atr*2:.2f})")
 
             if side == "LONG":
                 sl_abs = round(current_price - sl_val, 2)
-                tp_abs = round(current_price + sq_off_val, 2)
+                tp_abs = round(current_price + tp_val, 2)
                 trans_type = "BUY"
             else:
                 sl_abs = round(current_price + sl_val, 2)
-                tp_abs = round(current_price - sq_off_val, 2)
+                tp_abs = round(current_price - tp_val, 2)
                 trans_type = "SELL"
 
             if self.paper_mode:
-                cost = qty * current_price
-                sl_abs = current_price - sl_val
-                tp_abs = current_price + sq_off_val
-                trade_id = await self.db.save_trade(ticker, side, current_price, qty, "PAPER", sl_abs, tp_abs)
+                side_to_charge = "BUY" if side == "LONG" else "SELL"
+                res = calculate_indian_equity_charges(qty, current_price, side_to_charge, True)
+                trade_id = await self.db.save_trade(ticker, side, current_price, qty, "PAPER", sl_abs, tp_abs, entry_charges=res["total"])
                 self.positions[ticker] = {
                     "id": trade_id, "qty": qty, "entry_price": current_price, "best_price": current_price,
                     "symbol": info["symbol"], "token": info["token"], "sl": sl_abs, "tp": tp_abs, 
-                    "type": side, "variety": "PAPER", "entry_time": get_now_ist()
+                    "type": side, "variety": "PAPER", "entry_time": get_now_ist(), "entry_charges": res["total"]
                 }
                 signal = await self.db.get_latest_signal(ticker)
                 await telegram_bot.send_trade_alert(ticker, f"PAPER {side}", current_price, confidence, "AI SIGNAL", meta=signal.get("meta") if signal else {})
                 
-                if side == "LONG":
-                    self.virtual_cash -= (qty * current_price)
-                else:
-                    self.virtual_cash += (qty * current_price) # Proceeds from short
+                # Calculate margin blocked (Turnover / Leverage)
+                margin_required = (qty * current_price) / LEVERAGE
+                # We also subtract the entry charges from actual cash
+                self.virtual_cash -= (margin_required + res["total"])
                     
-                self._save_paper_state()
+                await self._save_paper_state()
                 return trade_id
 
             # LIVE SMART EXECUTION
@@ -641,10 +714,12 @@ class LiveTrader:
                 sl_abs = round(fill_price + sl_val, 2)
                 tp_abs = round(fill_price - sq_off_val, 2)
 
-            trade_id = await self.db.save_trade(ticker, side, fill_price, qty, "LIVE", sl_abs, tp_abs)
+            side_to_charge = "BUY" if side == "LONG" else "SELL"
+            res = calculate_indian_equity_charges(qty, fill_price, side_to_charge, True)
+            trade_id = await self.db.save_trade(ticker, side, fill_price, qty, "LIVE", sl_abs, tp_abs, entry_charges=res["total"])
             self.positions[ticker] = {
                 "id": trade_id, "qty": qty, "entry_price": fill_price, "sl": sl_abs, "tp": tp_abs, 
-                "type": side, "order_id": order_id, "variety": "SMART_LIMIT"
+                "type": side, "order_id": order_id, "variety": "SMART_LIMIT", "entry_charges": res["total"]
             }
             signal = await self.db.get_latest_signal(ticker)
             await telegram_bot.send_trade_alert(ticker, f"LIVE {side} (SMART)", fill_price, confidence, "BOT MANAGED", meta=signal.get("meta") if signal else {})
@@ -673,16 +748,37 @@ class LiveTrader:
                     current_price = entry_price
                     logger.warning(f"Using entry price fallback for {ticker} exit (Market likely closed)")
 
+                # PAPER Mode Accounting: 
+                # 1. Release Margin
+                margin_blocked = (qty * entry_price) / LEVERAGE
+                self.virtual_cash += margin_blocked
+                
+                # 2. Add/Subtract Net PnL (Value Change - Charges)
                 if side == "LONG":
-                    pnl = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
-                    self.virtual_cash += (qty * current_price)
-                else:
-                    pnl = (entry_price - current_price) / entry_price if entry_price > 0 else 0.0
-                    self.virtual_cash -= (qty * current_price)
+                    # For Cash Balance: We only subtract Exit Charges here because Entry Charges were already subtracted at entry
+                    res = calculate_indian_equity_charges(qty, current_price, "SELL", True)
+                    net_pnl_for_cash = (qty * (current_price - entry_price)) - res["total"]
+                    self.virtual_cash += net_pnl_for_cash
                     
-                await self.db.close_trade(pos["id"], current_price, pnl)
+                    # For Database Log: Net PnL Val = (Exit_Value - Exit_Charges) - (Entry_Value + Entry_Charges)
+                    net_pnl_val = (qty * current_price - res["total"]) - (qty * entry_price + pos.get("entry_charges", 0))
+                    pnl = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
+                else:
+                    # For Cash Balance: Net PnL = (Entry_Value - Exit_Value) - Exit_Charges
+                    res = calculate_indian_equity_charges(qty, current_price, "BUY", True)
+                    net_pnl_for_cash = (qty * (entry_price - current_price)) - res["total"]
+                    self.virtual_cash += net_pnl_for_cash
+                    
+                    # For Database Log: Net PnL Val = (Entry_Value - Entry_Charges) - (Exit_Value + Exit_Charges)
+                    net_pnl_val = (qty * entry_price - pos.get("entry_charges", 0)) - (qty * current_price + res["total"])
+                    pnl = (entry_price - current_price) / entry_price if entry_price > 0 else 0.0
+                
+                await self.db.close_trade(pos["id"], current_price, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
                 del self.positions[ticker]
-                console.print(f"[bold green]✔ PAPER CLOSED ({reason}): {ticker} @ ₹{current_price:,.2f} | PnL: {pnl*100:+.2f}%[/bold green]")
+                self.last_exit_times[ticker] = get_now_ist()
+                await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
+                
+                console.print(f"[bold green]✔ PAPER CLOSED ({reason}): {ticker} @ ₹{current_price:,.2f} | Net PnL: ₹{net_pnl_val:+.2f} ({pnl*100:+.2f}%)[/bold green]")
                 await telegram_bot.send_trade_alert(ticker, f"PAPER EXIT ({reason})", current_price, pnl)
                 self._save_paper_state()
                 return True
@@ -694,10 +790,14 @@ class LiveTrader:
             
             if side == "LONG":
                 pnl = (ltp - entry_price) / entry_price
+                res = calculate_indian_equity_charges(qty, ltp, "SELL", True)
+                net_pnl_val = (qty * ltp - res["total"]) - (qty * entry_price + pos.get("entry_charges", 0))
             else:
                 pnl = (entry_price - ltp) / entry_price
+                res = calculate_indian_equity_charges(qty, ltp, "BUY", True)
+                net_pnl_val = (qty * entry_price - pos.get("entry_charges", 0)) - (qty * ltp + res["total"])
                 
-            await self.db.close_trade(pos["id"], ltp, pnl)
+            await self.db.close_trade(pos["id"], ltp, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
             await telegram_bot.send_trade_alert(ticker, f"LIVE EXIT ({reason})", ltp, pnl)
             del self.positions[ticker]
             self._save_paper_state()
@@ -720,7 +820,7 @@ class LiveTrader:
     async def get_signal(self, ticker: str) -> dict:
         async with self.semaphore:
             try:
-                period = "730d" # Increased from 60d to satisfy 1400-bar volatility windows
+                period = "59d" # Max allowed by yfinance for 15m intervals to satisfy rolling windows
                 df_raw = await asyncio.to_thread(fetch_stock_data, ticker, period=period, interval=self.interval)
                 if df_raw.empty: return {}
                 sentiment = await asyncio.to_thread(fetch_news_sentiment, ticker)
@@ -813,7 +913,7 @@ class LiveTrader:
                 pnl = ((ltp - p["entry_price"]) / p["entry_price"] if p.get("type")=="LONG" else (p["entry_price"]-ltp)/p["entry_price"]) * 100
                 st.add_row(t, p.get("type"), f"₹{ltp:,.2f}", f"[{'green' if pnl>=0 else 'red'}]{pnl:+.2f}%")
             console.print(st)
-        console.print(f"Cash: ₹{account.get('buying_power', 0):,.2f} | Total: ₹{account.get('portfolio_value', 0):,.2f}\n")
+        console.print(f"Actual Cash: ₹{account.get('cash', 0):,.2f} | Buying Power (3x): ₹{account.get('buying_power', 0):,.2f} | Portfolio Equity: ₹{account.get('portfolio_value', 0):,.2f}\n")
 
     async def _trigger_daily_report(self, account_info: dict):
         try:
@@ -825,23 +925,31 @@ class LiveTrader:
             stats.update({'net_worth': final_net_worth, 'total_pnl_val': stats.get('total_pnl_val', 0.0), 'unrealized_pnl': daily_return_val - stats.get('total_pnl_val', 0.0), 'total_pnl_perc': (daily_return_val/opening_bal*100) if opening_bal>0 else 0.0})
             
             shadow_stats = await self.db.get_daily_stats("SHADOW")
-            shadow_equity = await self._calculate_shadow_equity()
-            shadow_opening = await self.db.get_opening_balance("SHADOW") or shadow_equity
-            s_return = shadow_equity - shadow_opening
-            shadow_stats.update({'net_worth': shadow_equity, 'total_pnl_val': shadow_stats.get('total_pnl_val', 0.0), 'unrealized_pnl': s_return - shadow_stats.get('total_pnl_val', 0.0), 'total_pnl_perc': (s_return/shadow_opening*100) if shadow_opening>0 else 0.0})
+            # Log account status
+            equity = await self._calculate_shadow_equity()
+            buying_power = self.shadow_cash * LEVERAGE
+            logger.info(f"STATUS: Cash: {self.shadow_cash:.2f} | Buying Power (3x): {buying_power:.2f} | Total Equity: {equity:.2f}")
+            
+            shadow_opening = await self.db.get_opening_balance("SHADOW") or equity
+            s_return = equity - shadow_opening
+            shadow_stats.update({'net_worth': equity, 'total_pnl_val': shadow_stats.get('total_pnl_val', 0.0), 'unrealized_pnl': s_return - shadow_stats.get('total_pnl_val', 0.0), 'total_pnl_perc': (s_return/shadow_opening*100) if shadow_opening>0 else 0.0})
             
             await telegram_bot.send_daily_report(stats, shadow_stats)
         except Exception as e: logger.error(f"Report failed: {e}")
 
     async def _evaluate_ticker(self, ticker: str) -> dict:
-        await asyncio.sleep(random.uniform(0, 2))
+        await asyncio.sleep(random.uniform(1, 5)) # Increased delay to prevent Angel One rate limiting
         sig = await self.get_signal(ticker)
         if sig:
             ens = sig.get("Ensemble Voter", {})
+            conf = ens.get("confidence", 0)
             p = await self.get_live_price(ticker)
-            if p > 0:
-                if ens.get("prediction") == 1: await self._execute_shadow_buy(ticker, p, ens.get("confidence", 0))
-                elif ens.get("prediction") == 0: await self._execute_shadow_short(ticker, p, ens.get("confidence", 0))
+            
+            # SHADOW ENTRY THRESHOLD: 0.75
+            if p > 0 and conf >= 0.75:
+                if ens.get("prediction") == 1: await self._execute_shadow_buy(ticker, p, conf)
+                elif ens.get("prediction") == 0: await self._execute_shadow_short(ticker, p, conf)
+            
             await asyncio.sleep(1.5)
             return sig
         return {}
@@ -862,38 +970,112 @@ class LiveTrader:
                 current_prices = await self.get_bulk_prices()
                 
                 now = get_now_ist()
+                p_type = "PAPER" if self.paper_mode else "LIVE"
                 
-                # Check Circuit Breaker
-                if self.opening_balance is None or (self.last_heartbeat_date and self.last_heartbeat_date != now.date()):
-                    self.opening_balance = await self.db.get_opening_balance("PAPER" if self.paper_mode else "LIVE")
+                # Check persistent state on fresh start
+                if self.opening_balance is None:
+                    # Initialize state from DB
+                    await self._load_states_from_db()
+                    
+                    self.opening_balance = await self.db.get_state(f"opening_balance_{p_type}")
+                    self.shadow_opening_balance = await self.db.get_state("opening_balance_SHADOW")
+                    
+                    cb_date_str = await self.db.get_state("circuit_broken_date")
+                    if cb_date_str: self.circuit_broken_date = datetime.strptime(cb_date_str, "%Y-%m-%d").date()
+                    hb_date_str = await self.db.get_state("last_heartbeat_date")
+                    if hb_date_str: self.last_heartbeat_date = datetime.strptime(hb_date_str, "%Y-%m-%d").date()
+                    reset_date_str = await self.db.get_state("last_reset_date")
+                    if reset_date_str: self.last_reset_date = datetime.strptime(reset_date_str, "%Y-%m-%d").date()
+                    
+                    exit_times_raw = await self.db.get_state("last_exit_times", {})
+                    self.last_exit_times = {k: IST.localize(datetime.strptime(v, "%Y-%m-%d %H:%M:%S")) for k, v in exit_times_raw.items()}
+
+                # Daily Reset (Only once per day)
+                if (not self.last_reset_date or self.last_reset_date != now.date()):
+                    logger.info("New day detected. Resetting daily state...")
+                    
+                    # 1. Reset Primary Opening Balance
+                    self.opening_balance = await self.db.get_opening_balance(p_type)
                     if not self.opening_balance: self.opening_balance = account.get('portfolio_value', 100000.0)
-                    self.circuit_broken_date = None # Reset for new day
-                    if self.last_heartbeat_date: # Only ACK if it wasn't a fresh start
-                         self.last_heartbeat_date = now.date() 
+                    await self.db.set_state(f"opening_balance_{p_type}", self.opening_balance)
+                    
+                    # 2. Reset Shadow Opening Balance
+                    self.shadow_opening_balance = await self.db.get_opening_balance("SHADOW")
+                    if not self.shadow_opening_balance: self.shadow_opening_balance = await self._calculate_shadow_equity()
+                    await self.db.set_state("opening_balance_SHADOW", self.shadow_opening_balance)
+                    
+                    # 3. Clear Circuit Breaker
+                    self.circuit_broken_date = None
+                    await self.db.set_state("circuit_broken_date", None)
+                    
+                    self.last_reset_date = now.date()
+                    await self.db.set_state("last_reset_date", self.last_reset_date.strftime("%Y-%m-%d"))
                 
-                current_equity = account.get('portfolio_value', 0)
-                # SAFETY: Only trigger if we have a valid non-zero equity reading to avoid API timeout false-alarms
-                if self.opening_balance > 0 and current_equity > 0:
-                    drawdown = (self.opening_balance - current_equity) / self.opening_balance
-                    if drawdown >= MAX_DAILY_DRAWDOWN_PCT and self.circuit_broken_date != now.date():
-                        msg = f"🛑 <b>CIRCUIT BREAKER TRIGGERED</b>\nDaily Drawdown: {drawdown*100:.2f}%\nClosing all positions and stopping for the day."
-                        logger.warning(msg)
+                # Safety fallbacks for opening balances
+                if self.opening_balance is None:
+                    self.opening_balance = account.get('portfolio_value', 100000.0)
+                    await self.db.set_state(f"opening_balance_{p_type}", self.opening_balance)
+                
+                if self.shadow_opening_balance is None:
+                    self.shadow_opening_balance = await self._calculate_shadow_equity()
+                    await self.db.set_state("opening_balance_SHADOW", self.shadow_opening_balance)
+                
+                # INTRADAY AUTO SQUARE-OFF (Triggered after 3:15 PM IST)
+                is_square_off_time = (now.hour == 15 and now.minute >= 15) or (now.hour > 15)
+                if not is_market_holiday() and is_square_off_time:
+                    if self.positions or self.shadow_positions:
+                        msg = "🕒 <b>INTRADAY SQUARE-OFF (3:15 PM)</b>\nClosing all remaining positions for the day."
+                        logger.info(msg)
                         await telegram_bot.send_message(msg)
                         
-                        # Close all positions
                         for t in list(self.positions.keys()):
-                            if self.paper_mode or is_market_open():
-                                await self.place_exit_order(t, reason="CIRCUIT BREAKER")
+                            await self.place_exit_order(t, reason="AUTO SQUARE-OFF")
                         
-                        self.circuit_broken_date = now.date()
-                        account = await self.get_account_info() # Refresh after closing
+                        for t in list(self.shadow_positions.keys()):
+                            await self._execute_shadow_sell(t, current_prices.get(t, 0.0), reason="AUTO SQUARE-OFF")
+                        
+                        account = await self.get_account_info()
+
+                # RISK CIRCUIT BREAKER (Check both Primary and Shadow)
+                max_loss_pct = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", 0.025))
+                
+                # 1. Primary Portfolio Drawdown
+                current_equity = account.get('portfolio_value', 0)
+                primary_drawdown = 0
+                if self.opening_balance and self.opening_balance > 0 and current_equity > 0:
+                    primary_drawdown = (self.opening_balance - current_equity) / self.opening_balance
+                
+                # 2. Shadow Portfolio Drawdown
+                shadow_equity = await self._calculate_shadow_equity()
+                shadow_opening = self.shadow_opening_balance or 100000.0
+                shadow_drawdown = (shadow_opening - shadow_equity) / shadow_opening if shadow_opening > 0 else 0
+                
+                # IMPORTANT: Only trigger circuit breaker if market is open and we haven't broken today yet
+                if is_market_open() and (primary_drawdown >= max_loss_pct or shadow_drawdown >= max_loss_pct) and self.circuit_broken_date != now.date():
+                    trigger = "PRIMARY" if primary_drawdown >= max_loss_pct else "SHADOW"
+                    dd_pct = max(primary_drawdown, shadow_drawdown)
+                    msg = f"🛑 <b>CIRCUIT BREAKER TRIGGERED ({trigger})</b>\nMax Daily Drawdown: {dd_pct*100:.2f}%\nClosing all positions and halting for the day."
+                    logger.warning(msg)
+                    await telegram_bot.send_message(msg)
+                    
+                    # Force square off all portfolios
+                    if self.paper_mode or is_market_open():
+                        for t in list(self.positions.keys()):
+                            await self.place_exit_order(t, reason="CIRCUIT BREAKER")
+                    
+                    for t in list(self.shadow_positions.keys()):
+                        await self._execute_shadow_sell(t, current_prices.get(t, 0.0), reason="CIRCUIT BREAKER")
+                    
+                    self.circuit_broken_date = now.date()
+                    await self.db.set_state("circuit_broken_date", self.circuit_broken_date.strftime("%Y-%m-%d"))
+                    account = await self.get_account_info()
                 
                 if self.circuit_broken_date == now.date():
-                    # Even on first run, if circuit is broken, we should print status and then sleep
                     self._print_status(all_signals if 'all_signals' in locals() else {}, account)
                     logger.info("Circuit breaker active. Sleeping until tomorrow...")
                     await self._interruptible_sleep(3600)
                     continue
+
 
                 if is_market_open() and now.hour == 9 and now.minute >= 16 and self.last_heartbeat_date != now.date():
                     p_type = "PAPER" if self.paper_mode else "LIVE"
@@ -907,8 +1089,14 @@ class LiveTrader:
                     
                     await telegram_bot.send_message(msg)
                     self.last_heartbeat_date = now.date()
+                    await self.db.set_state("last_heartbeat_date", self.last_heartbeat_date.strftime("%Y-%m-%d"))
 
-                results = await asyncio.gather(*[self._evaluate_ticker(t) for t in self.tickers])
+                # Process tickers sequentially with a small delay to avoid broker rate limits
+                results = []
+                for t in self.tickers:
+                    res = await self._evaluate_ticker(t)
+                    results.append(res)
+                    await asyncio.sleep(1.0) # 1-second throttle
                 all_signals = {t: s for t, s in zip(self.tickers, results) if s}
                 for t, s in all_signals.items(): s["last_price"] = current_prices.get(t, 0.0)
 
@@ -918,13 +1106,23 @@ class LiveTrader:
                 
                 if is_market_open() or run_once:
                     for t, sig in all_signals.items():
+                        # NO NEW TRADES AFTER 3:00 PM
+                        if now.hour >= 15:
+                            continue
+
+                        # COOLDOWN CHECK: Skip if exited in the last 60 minutes
+                        last_exit = self.last_exit_times.get(t)
+                        if last_exit and (now - last_exit).total_seconds() < 3600:
+                            continue
+
                         ens = sig.get("Ensemble Voter", {})
                         if ens.get("is_confident") and not self.positions.get(t):
                             prediction = ens.get("prediction")
+                            confidence = min(1.0, ens.get("confidence", 0.0))
                             if prediction == 1: # LONG
-                                await self.place_entry_order(t, side="LONG", current_price=sig.get("last_price", 0.0), confidence=ens.get("confidence", 0.0))
+                                await self.place_entry_order(t, side="LONG", current_price=sig.get("last_price", 0.0), confidence=confidence)
                             elif prediction == 0: # SHORT
-                                await self.place_entry_order(t, side="SHORT", current_price=sig.get("last_price", 0.0), confidence=ens.get("confidence", 0.0))
+                                await self.place_entry_order(t, side="SHORT", current_price=sig.get("last_price", 0.0), confidence=confidence)
                             account = await self.get_account_info()
                 
                 await self.db.log_portfolio_state(account["portfolio_value"], account["cash"], 0.0, "PAPER" if self.paper_mode else "LIVE")

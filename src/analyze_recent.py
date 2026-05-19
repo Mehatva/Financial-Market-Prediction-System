@@ -22,7 +22,7 @@ async def analyze_recent():
         # 1. Trade Volume and Success
         since = datetime.now() - timedelta(hours=48)
         trades = await conn.fetch("""
-            SELECT portfolio_type, type, status, pnl_perc, entry_time, exit_time, symbol
+            SELECT portfolio_type, type, status, pnl_perc, net_pnl_val, entry_time, exit_time, symbol
             FROM trades t
             JOIN tickers tk ON t.ticker_id = tk.id
             WHERE entry_time >= $1 OR exit_time >= $1
@@ -41,9 +41,10 @@ async def analyze_recent():
                 print(f"  Closed: {len(closed)} | Open: {len(p_trades) - len(closed)}")
                 if closed:
                     win_rate = len(wins)/len(closed)*100
-                    total_pnl = sum([t['pnl_perc'] or 0 for t in closed]) * 100
+                    total_pnl_perc = sum([t['pnl_perc'] or 0 for t in closed]) * 100
+                    realized_val = sum([t['net_pnl_val'] or 0.0 for t in closed])
                     print(f"  Win Rate: {win_rate:.1f}%")
-                    print(f"  Realized PnL: {total_pnl:+.2f}%")
+                    print(f"  Realized Net PnL: ₹{realized_val:+.2f} (Gross Move: {total_pnl_perc:+.2f}%)")
                 
                 # Check for extreme confidence values
                 signals = await conn.fetch("""

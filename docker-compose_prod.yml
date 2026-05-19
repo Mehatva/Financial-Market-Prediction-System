@@ -13,6 +13,9 @@ services:
       - pgdata_prod:/var/lib/postgresql/data
     ports:
       - "5432:5432"
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
 
   bot:
     build: .
@@ -20,18 +23,25 @@ services:
     restart: always
     depends_on:
       - db
+    dns:
+      - 8.8.8.8
+      - 1.1.1.1
     environment:
-      - DB_URL=postgresql://ayman:${DB_PASSWORD:-trading_pass}@db:5432/trading_bot
-      # Pass through Angel One Credentials (Mapping to .env)
+      - DB_HOST=db
+      - DB_PORT=5432
+      - DB_NAME=trading_bot
+      - DB_USER=ayman
+      - DB_PASSWORD=${DB_PASSWORD:-trading_pass}
+      # Pass through Angel One Credentials
       - ANGEL_API_KEY=${ANGEL_API_KEY}
-      - ANGEL_CLIENT_ID=${ANGEL_CLIENT_ID}
-      - ANGEL_PIN=${ANGEL_PIN}
+      - ANGEL_CLIENT_CODE=${ANGEL_CLIENT_CODE}
+      - ANGEL_PASSWORD=${ANGEL_PASSWORD}
       - ANGEL_TOTP_SECRET=${ANGEL_TOTP_SECRET}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
     volumes:
       - .:/app
-    command: ["python", "src/live_trader.py", "--tickers", "RELIANCE", "--paper"]
+    command: ["python", "src/live_trader.py"]
 
 volumes:
   pgdata_prod:

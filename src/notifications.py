@@ -64,10 +64,10 @@ class TelegramHandler:
         val_str = f"{confidence*100:+.2f}%" if is_exit else f"{confidence*100:.1f}%"
         
         msg = (
-            f"{emoji} <b>{tag} TRADE: {side}</b>\n"
-            f"--------------------\n"
+            f"{emoji} <b>AI TRADE ALERT: {side}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>Stock:</b> <code>{ticker}</code>\n"
-            f"<b>Price:</b> Rs.{price:.2f}\n"
+            f"<b>Price:</b> ₹{price:.2f}\n"
             f"<b>{label}:</b> {val_str}\n"
         )
         
@@ -96,9 +96,9 @@ class TelegramHandler:
         
         msg = (
             f"📊 <b>{title}</b>\n"
-            f"--------------------\n"
-            f"<b>Net Worth:</b> Rs.{total_value:,.2f}\n"
-            f"<b>Free Cash:</b> Rs.{cash:,.2f}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Net Worth:</b> ₹{total_value:,.2f}\n"
+            f"<b>Free Cash:</b> ₹{cash:,.2f}\n"
             f"<b>Positions:</b> {len(positions)}\n"
             f"<b>Day's PnL:</b> {pnl_emoji} {daily_pnl:+.2f}%\n"
         )
@@ -109,11 +109,17 @@ class TelegramHandler:
                 qty = pos.get('qty', 0)
                 entry = pos.get('entry_price', 0.0)
                 current = pos.get('ltp', entry) # Use entry if ltp not provided
-                pnl_val = (current - entry) * qty
-                pnl_perc = (current - entry) / entry * 100 if entry > 0 else 0.0
+                side = pos.get('type', 'LONG')
+                
+                if side == 'LONG':
+                    pnl_val = (current - entry) * qty
+                    pnl_perc = (current - entry) / entry * 100 if entry > 0 else 0.0
+                else:
+                    pnl_val = (entry - current) * qty
+                    pnl_perc = (entry - current) / entry * 100 if entry > 0 else 0.0
                 
                 trend = "🟢" if pnl_val >= 0 else "🔴"
-                msg += f"• <code>{ticker}</code>: {qty} @ Rs.{entry:.2f} {trend} ({pnl_perc:+.2f}%)\n"
+                msg += f"• <code>{ticker}</code>: {qty} @ ₹{entry:.2f} {trend} ({pnl_perc:+.2f}%)\n"
             
         msg += f"\n📅 <i>{get_now_ist().strftime('%Y-%m-%d %H:%M')}</i>"
         return await self.send_message(msg)
@@ -126,14 +132,14 @@ class TelegramHandler:
         
         msg = (
             f"🏁 <b>MARKET CLOSED: PERFORMANCE REPORT</b>\n"
-            f"--------------------\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>🧪 PAPER PORTFOLIO</b>\n"
             f"• <b>Daily Return:</b> {pnl_emoji} {pnl_perc:+.2f}%\n"
             f"• <b>Realized P&L:</b> ₹{pnl_val:,.2f}\n"
             f"• <b>Unrealized P&L:</b> ₹{summary.get('unrealized_pnl', 0.0):,.2f}\n"
             f"• <b>Final Net Worth:</b> ₹{summary.get('net_worth', 0.0):,.2f}\n"
             f"• <b>Activity:</b> {summary.get('closed_count', 0)} Trades ({summary.get('wins', 0)}W | {summary.get('losses', 0)}L)\n"
-            f"--------------------\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
         )
         
         if shadow_summary:
@@ -147,7 +153,7 @@ class TelegramHandler:
                 f"• <b>Unrealized P&L:</b> ₹{shadow_summary.get('unrealized_pnl', 0.0):,.2f}\n"
                 f"• <b>Final Net Worth:</b> ₹{shadow_summary.get('net_worth', 0.0):,.2f}\n"
                 f"• <b>Activity:</b> {shadow_summary.get('closed_count', 0)} Trades ({shadow_summary.get('wins', 0)}W | {shadow_summary.get('losses', 0)}L)\n"
-                f"--------------------\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
             )
             
         msg += f"<i>Stats are based on closed positions today. Bot will resume at next market open.</i>\n"
@@ -160,7 +166,7 @@ class TelegramHandler:
                 return True
             return await self.send_message("🔍 <b>Scan Complete</b>: No strong AI signals detected in this cycle.")
             
-        msg = "🎯 <b>AI SCAN SIGNALS DETECTED</b>\n--------------------\n"
+        msg = "🎯 <b>AI SCAN SIGNALS DETECTED</b>\n━━━━━━━━━━━━━━━━━━━━\n"
         for sig in signals_found:
             msg += f"• <code>{sig['ticker']}</code>: <b>{sig['action']}</b> ({sig['conf']})\n"
             
@@ -187,13 +193,13 @@ class TelegramHandler:
         
         msg = (
             f"🕚 <b>HOURLY SYSTEM UPDATE</b>\n"
-            f"--------------------\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"💰 <b>PORTFOLIO HEALTH</b>\n"
             f"• <b>Paper Net Worth:</b> ₹{paper_equity:,.2f} ({paper_trend} {paper_return_perc:+.2f}%)\n"
             f"• <b>Shadow Net Worth:</b> ₹{shadow_equity:,.2f} ({shadow_trend} {shadow_return_perc:+.2f}%)\n"
             f"• <b>Total Invested Today:</b> ₹{paper_invested + shadow_invested:,.2f}\n"
             f"• <b>Today's Win Rate:</b> {win_rate:.1f}%\n"
-            f"--------------------\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
         )
         
         # Segmented Tables
@@ -208,7 +214,11 @@ class TelegramHandler:
                 ltp = current_prices.get(stock, entry)
                 
                 if status == 'OPEN':
-                    pnl = (ltp - entry) / entry * 100 if entry > 0 else 0
+                    if side == 'LONG':
+                        pnl = (ltp - entry) / entry * 100 if entry > 0 else 0
+                    else:
+                        pnl = (entry - ltp) / entry * 100 if entry > 0 else 0
+                        
                     trend = "🟢" if pnl >= 0 else "🔴"
                     msg += f"• <code>{stock}</code>: {side} @ {entry:.1f} → {ltp:.1f} {trend} ({pnl:+.2f}%)\n"
                     
@@ -240,10 +250,10 @@ class TelegramHandler:
             
         msg = (
             f"⚠️ <b>BOT SYSTEM ALERT: {error_type}</b>\n"
-            f"--------------------\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"<b>Details:</b> <i>{details}</i>\n"
             f"<b>Recommended Action:</b> <code>{suggested_action}</code>\n"
-            f"--------------------\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🕒 <i>Time: {get_now_ist().strftime('%H:%M:%S')}</i>"
         )
         

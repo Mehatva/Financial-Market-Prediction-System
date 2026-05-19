@@ -92,8 +92,27 @@ def seconds_until_next_open() -> int:
     diff = (next_open - now_et).total_seconds()
     return max(int(diff), 60)
 
+_smartapi_instance = None
+_token_cache = None
+
 def get_smartapi_client():
-    """Initializes and authenticates the Angel One SmartAPI client."""
+    """Initializes and authenticates the Angel One SmartAPI client (Singleton)."""
+    global _smartapi_instance
+    
+    # Check if instance exists and is likely still active
+    if _smartapi_instance is not None:
+        try:
+            # Quick check to see if we can still fetch a minor endpoint
+            res = _smartapi_instance.rmsLimit()
+            if res.get('status'):
+                return _smartapi_instance
+            else:
+                logger.info(f"Angel One session invalid ({res.get('message', 'Expired')}). Re-authenticating...")
+                _smartapi_instance = None
+        except Exception as e:
+            logger.info(f"Cached Angel One session check failed: {e}. Re-authenticating...")
+            _smartapi_instance = None
+
     api_key = os.getenv("ANGEL_API_KEY")
     client_code = os.getenv("ANGEL_CLIENT_CODE", os.getenv("ANGEL_CLIENT_ID"))
     password = os.getenv("ANGEL_PASSWORD", os.getenv("ANGEL_PIN"))
@@ -115,10 +134,13 @@ def get_smartapi_client():
 
     # Attempt to login
     try:
+        # Pre-set IP to bypass the library's internal (and slow) IP detection
+        smartApi.clientPublicIP = "106.193.147.210" 
         data = smartApi.generateSession(client_code, password, totp)
         if data['status']:
             logger.info(f"Authenticated with Angel One successfully as {client_code}.")
-            return smartApi
+            _smartapi_instance = smartApi
+            return _smartapi_instance
         else:
             logger.error(f"Login Failed: {data.get('message', 'Unknown Error')}")
             return None
@@ -142,35 +164,42 @@ def fetch_instrument_tokens():
 def get_token_info(symbol: str, exchange: str = "NSE") -> str:
     """
     Returns the token string for a given symbol and exchange.
-    Example: get_token_info("RELIANCE", "NSE") -> "2885"
+    Uses a global cache to avoid repeated 15MB file reads.
     """
+    global _token_cache
+    
     # Most NSE equity symbols end in -EQ in Angel One's master list
     if exchange == "NSE" and "-EQ" not in symbol and not symbol.endswith("NIFTY"):
         search_symbol = f"{symbol}-EQ"
     else:
         search_symbol = symbol
 
-    if not os.path.exists(TOKEN_FILE):
-        fetch_instrument_tokens()
+    if _token_cache is None:
+        if not os.path.exists(TOKEN_FILE):
+            fetch_instrument_tokens()
+        
+        try:
+            with open(TOKEN_FILE, 'r') as f:
+                _token_cache = json.load(f)
+        except Exception as e:
+            logger.error(f"Error reading token file: {e}")
+            return None
 
+    # Search in cache
     try:
-        with open(TOKEN_FILE, 'r') as f:
-            tokens = json.load(f)
-            
-        # First pass: try with EQ suffix
-        for item in tokens:
+        # First pass: try with EQ suffix or exact search_symbol
+        for item in _token_cache:
             if item.get('exch_seg') == exchange and item.get('symbol') == search_symbol:
                 return item.get('token')
                 
         # Second pass: Exact match if EQ trick failed
-        for item in tokens:
+        for item in _token_cache:
             if item.get('exch_seg') == exchange and item.get('symbol') == symbol:
                 return item.get('token')
                 
-        logger.warning(f"Could not find token for {symbol} on {exchange}.")
         return None
     except Exception as e:
-        logger.error(f"Error reading token file: {e}")
+        logger.error(f"Error searching token cache: {e}")
         return None
 
 if __name__ == "__main__":

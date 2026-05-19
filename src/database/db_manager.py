@@ -58,6 +58,40 @@ class DBManager:
                     logger.error(f"Failed to initialize database: {e}")
             else:
                 logger.debug("Database tables already exist.")
+            
+            # Ensure 'system_state' table exists
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS system_state (
+                    key TEXT PRIMARY KEY,
+                    value JSONB,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+
+            # MIGRATION: Add charges columns to 'trades' if they don't exist
+            await conn.execute("""
+                DO $$ 
+                BEGIN 
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='trades' AND column_name='entry_charges') THEN
+                        ALTER TABLE trades ADD COLUMN entry_charges DOUBLE PRECISION DEFAULT 0;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='trades' AND column_name='exit_charges') THEN
+                        ALTER TABLE trades ADD COLUMN exit_charges DOUBLE PRECISION DEFAULT 0;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='trades' AND column_name='net_pnl_val') THEN
+                        ALTER TABLE trades ADD COLUMN net_pnl_val DOUBLE PRECISION DEFAULT 0;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='trades' AND column_name='best_price') THEN
+                        ALTER TABLE trades ADD COLUMN best_price DOUBLE PRECISION;
+                    END IF;
+                END $$;
+            """)
+
+    async def get_all_tickers(self):
+        """Retrieves all tickers and their tokens from the database."""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT symbol, token, exchange FROM tickers WHERE is_active = TRUE")
+            return [dict(r) for r in rows]
 
     async def get_ticker_id(self, symbol: str) -> int:
         """Retrieves or creates a ticker ID for a given symbol."""
@@ -86,29 +120,35 @@ class DBManager:
                 get_now_ist().replace(tzinfo=None), ticker_id, prediction, confidence, voter_split, json.dumps(meta) if meta else None
             )
 
-    async def save_trade(self, symbol: str, trade_type: str, price: float, qty: int, portfolio_type: str = "PAPER", sl: float = None, tp: float = None):
+    async def save_trade(self, symbol: str, trade_type: str, price: float, qty: int, portfolio_type: str = "PAPER", sl: float = None, tp: float = None, entry_charges: float = 0.0, best_price: float = None):
         """Logs a new trade entry."""
         ticker_id = await self.get_ticker_id(symbol)
+        if best_price is None: best_price = price
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
                 """
-                INSERT INTO trades (ticker_id, type, status, entry_price, qty, portfolio_type, stop_loss, take_profit)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                INSERT INTO trades (ticker_id, type, status, entry_price, qty, portfolio_type, stop_loss, take_profit, entry_charges, best_price)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
                 RETURNING id
                 """,
-                ticker_id, trade_type, 'OPEN', price, qty, portfolio_type, sl, tp
+                ticker_id, trade_type, 'OPEN', price, qty, portfolio_type, sl, tp, entry_charges, best_price
             )
 
-    async def close_trade(self, trade_id: int, exit_price: float, pnl_perc: float):
+    async def update_best_price(self, trade_id: int, best_price: float):
+        """Updates the peak price reached for a trade (for trailing stop persistence)."""
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE trades SET best_price = $1 WHERE id = $2", best_price, trade_id)
+
+    async def close_trade(self, trade_id: int, exit_price: float, pnl_perc: float, exit_charges: float = 0.0, net_pnl_val: float = 0.0):
         """Updates a trade record when it is closed."""
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """
                 UPDATE trades 
-                SET status = $1, exit_price = $2, exit_time = $3, pnl_perc = $4
-                WHERE id = $5
+                SET status = $1, exit_price = $2, exit_time = $3, pnl_perc = $4, exit_charges = $5, net_pnl_val = $6
+                WHERE id = $7
                 """,
-                'CLOSED', exit_price, get_now_ist().replace(tzinfo=None), pnl_perc, trade_id
+                'CLOSED', exit_price, get_now_ist().replace(tzinfo=None), pnl_perc, exit_charges, net_pnl_val, trade_id
             )
 
     async def get_active_trades(self, portfolio_type: str = "PAPER"):
@@ -209,9 +249,9 @@ class DBManager:
             wins = [r for r in closed_trades if (r['pnl_perc'] or 0) > 0]
             losses = [r for r in closed_trades if (r['pnl_perc'] or 0) <= 0]
             
-            # total_pnl_val is calculated from exit_price and entry_price * qty
-            # This is specifically for REALIZED profit
-            total_realized_pnl = sum([((r['exit_price'] - r['entry_price']) * r['qty']) for r in closed_trades if r['exit_price'] and r['entry_price']])
+            # total_pnl_val is the sum of net_pnl_val from the database
+            # This correctly accounts for all entry and exit charges.
+            total_realized_pnl = sum([r['net_pnl_val'] or 0.0 for r in closed_trades])
             
             return {
                 "trades_count": len(rows),
@@ -236,3 +276,74 @@ class DBManager:
                 today
             )
             return [dict(r) for r in rows]
+            
+    async def get_model_accuracy_weights(self, lookback_signals: int = 100) -> dict:
+        """
+        Calculates accuracy-based weights for each sub-model by comparing 
+        historical predictions in metadata against actual trade outcomes.
+        Returns a dict: {model_name: weight_float}
+        """
+        if not self.pool:
+            return {}
+            
+        async with self.pool.acquire() as conn:
+            # Join signals with trades on ticker_id and time proximity
+            rows = await conn.fetch("""
+                SELECT s.metadata, t.net_pnl_val, t.type as trade_type
+                FROM signals s
+                JOIN trades t ON s.ticker_id = t.ticker_id 
+                AND t.entry_time BETWEEN s.time AND s.time + INTERVAL '5 minutes'
+                WHERE t.status = 'CLOSED'
+                ORDER BY s.time DESC
+                LIMIT $1
+            """, lookback_signals)
+            
+            if not rows:
+                return {
+                    "Random Forest": 1.0,
+                    "Gradient Boosting": 1.0,
+                    "Logistic Regression": 1.0,
+                    "Candle Pattern GBM": 1.0
+                }
+                
+            model_scores = {"Random Forest": 0, "Gradient Boosting": 0, "Logistic Regression": 0, "Candle Pattern GBM": 0}
+            model_counts = model_scores.copy()
+            
+            for r in rows:
+                meta = json.loads(r['metadata']) if isinstance(r['metadata'], str) else r['metadata']
+                if not meta: continue
+                
+                is_win = (r['net_pnl_val'] > 0)
+                # If win, correct direction was the trade direction. If loss, opposite.
+                correct_dir = 1 if (r['trade_type'] == 'LONG' and is_win) or (r['trade_type'] == 'SHORT' and not is_win) else 0
+                if not is_win:
+                    correct_dir = 0 if r['trade_type'] == 'LONG' else 1
+
+                for m_name in model_scores.keys():
+                    if m_name in meta:
+                        pred = meta[m_name].get('prediction')
+                        if pred is not None:
+                            model_counts[m_name] += 1
+                            model_scores[m_name] += 1 if pred == correct_dir else -0.5
+
+            final_weights = {}
+            for m_name, score in model_scores.items():
+                count = model_counts[m_name]
+                accuracy = max(0, score / count) if count > 0 else 0.5
+                final_weights[m_name] = round(0.5 + (accuracy * 1.5), 2)
+                    
+            return final_weights
+
+    async def set_state(self, key: str, value):
+        """Saves a value to the system_state table."""
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO system_state (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = CURRENT_TIMESTAMP",
+                key, json.dumps(value)
+            )
+
+    async def get_state(self, key: str, default=None):
+        """Retrieves a value from the system_state table."""
+        async with self.pool.acquire() as conn:
+            val = await conn.fetchval("SELECT value FROM system_state WHERE key = $1", key)
+            return json.loads(val) if val is not None else default
