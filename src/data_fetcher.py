@@ -136,16 +136,27 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h", for
         logger.error(f"yfinance fetch failed: {e}")
         return pd.DataFrame()
 
+_MARKET_CONTEXT_CACHE = {}
+
 def _add_market_context(df_new: pd.DataFrame, period: str, interval: str) -> pd.DataFrame:
-    """Helper to add VIX and Index context to a DataFrame."""
+    """Helper to add VIX and Index context to a DataFrame, with caching."""
     logger.info("Adding market context data...")
     is_indian = True 
     vix_ticker = "^INDIAVIX" if is_indian else "^VIX"
     index_ticker = "^NSEI" if is_indian else "SPY"
     
+    cache_key = f"{period}_{interval}"
+    now = datetime.now()
+    
     try:
-        vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
-        spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
+        # Use cache if less than 5 minutes old
+        if cache_key in _MARKET_CONTEXT_CACHE and (now - _MARKET_CONTEXT_CACHE[cache_key]['time']).total_seconds() < 300:
+            vix = _MARKET_CONTEXT_CACHE[cache_key]['vix']
+            spy = _MARKET_CONTEXT_CACHE[cache_key]['spy']
+        else:
+            vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
+            spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
+            _MARKET_CONTEXT_CACHE[cache_key] = {'vix': vix, 'spy': spy, 'time': now}
         
         # Force consistent datetime precision to seconds
         df_new.index = pd.to_datetime(df_new.index, utc=True).astype('datetime64[s, UTC]')

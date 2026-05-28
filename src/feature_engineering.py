@@ -50,6 +50,11 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     data['Volatility_20'] = data['Close'].rolling(window=20 * W).std()
     data['BB_Upper'] = data['SMA_20'] + (data['Volatility_20'] * 2)
     data['BB_Lower'] = data['SMA_20'] - (data['Volatility_20'] * 2)
+    
+    # Z-Score of Returns (Statistical Anomaly Detection)
+    # Replaces simple RSI to identify true statistical over-extension
+    data['Daily_Return'] = data['Close'].pct_change()
+    data['Return_Z_Score'] = (data['Daily_Return'] - data['Daily_Return'].rolling(window=20 * W).mean()) / (data['Daily_Return'].rolling(window=20 * W).std() + 1e-9)
 
     # 2b. Cyclical Time Features
     time_col = 'Datetime' if 'Datetime' in data.columns else 'Date'
@@ -73,17 +78,50 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     data['ATR_14'] = tr.rolling(window=14 * W).mean()
 
-    # 3. Momentum (RSI, MACD, ROC)
+    # 3. Institutional Alpha Features (Volume & Order Flow Proxy)
+    # a. Intraday VWAP (Volume Weighted Average Price) - Resets daily
+    typical_price = (data['High'] + data['Low'] + data['Close']) / 3
+    data['Vol_Price'] = typical_price * data['Volume']
+    if pd.api.types.is_datetime64_any_dtype(data.index):
+        data['Cum_Vol_Price'] = data.groupby(data.index.date)['Vol_Price'].cumsum()
+        data['Cum_Vol'] = data.groupby(data.index.date)['Volume'].cumsum()
+    else:
+        data['Cum_Vol_Price'] = data['Vol_Price'].cumsum()
+        data['Cum_Vol'] = data['Volume'].cumsum()
+        
+    data['VWAP'] = data['Cum_Vol_Price'] / (data['Cum_Vol'] + 1e-9)
+    data['VWAP_Distance'] = (data['Close'] - data['VWAP']) / (data['VWAP'] + 1e-9)
+    
+    # b. Pseudo-OBV Momentum (On-Balance Volume Proxy)
+    obv = np.where(data['Close'] > data['Close'].shift(1), data['Volume'], 
+          np.where(data['Close'] < data['Close'].shift(1), -data['Volume'], 0))
+    data['OBV'] = pd.Series(obv, index=data.index).cumsum()
+    data['OBV_Slope_5'] = data['OBV'].diff(periods=5 * W) / (data['OBV'].shift(5 * W) + 1e-9)
+    
+    # c. Volume Imbalance Spike
+    vol_mean_20 = data['Volume'].rolling(window=20 * W).mean()
+    data['Volume_Spike_Ratio'] = data['Volume'] / (vol_mean_20 + 1e-9)
+    
+    # d. Sector Correlation & Relative Strength (if index data merged)
+    if 'SPY_Return' in data.columns:
+        # 20-period rolling Beta to Index
+        cov = data['Daily_Return'].rolling(window=20 * W).cov(data['SPY_Return'])
+        var = data['SPY_Return'].rolling(window=20 * W).var()
+        data['Sector_Beta'] = cov / (var + 1e-9)
+        # Alpha/Relative Strength vs Index
+        data['Relative_Strength_vs_Index'] = data['Daily_Return'] - data['SPY_Return']
+        # Sector Momentum Lag (Arbitrage)
+        data['Sector_Momentum_Lag_1'] = data['SPY_Return'].shift(1)
+    else:
+        data['Sector_Beta'] = 1.0
+        data['Relative_Strength_vs_Index'] = 0.0
+        data['Sector_Momentum_Lag_1'] = 0.0
+
+    # 4. Filtered Momentum
     data['ROC_10'] = data['Close'].pct_change(periods=10 * W)
     data['RSI_14'] = compute_rsi(data['Close'], window=14 * W)
 
-    ema_12 = data['Close'].ewm(span=12 * W, adjust=False).mean()
-    ema_26 = data['Close'].ewm(span=26 * W, adjust=False).mean()
-    data['MACD'] = ema_12 - ema_26
-    data['MACD_Signal'] = data['MACD'].ewm(span=9 * W, adjust=False).mean()
-
-    # 4. Returns & Lag Features
-    data['Daily_Return'] = data['Close'].pct_change()
+    # 5. Lag Features
     data['Lag_Return_1'] = data['Daily_Return'].shift(1)
     data['Lag_Return_2'] = data['Daily_Return'].shift(2)
     data['Lag_Return_3'] = data['Daily_Return'].shift(3)
@@ -96,12 +134,12 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     data = add_candle_pattern_features(data)
 
     # 7. MARKET REGIME DETECTION (Volatility Percentile)
-    # Calculate a rolling 100-day (approx 4 months) volatility percentile
-    vol_window = 100 * W
-    data['Vol_100'] = data['Daily_Return'].rolling(window=vol_window).std()
+    # Calculate a rolling 30-day (approx 1.5 months) volatility percentile
+    vol_window = 30 * W
+    data['Vol_30'] = data['Daily_Return'].rolling(window=vol_window).std()
     
     # We use a rolling rank to get the percentile
-    data['Vol_Percentile'] = data['Vol_100'].rolling(window=vol_window * 2).apply(
+    data['Vol_Percentile'] = data['Vol_30'].rolling(window=vol_window * 2).apply(
         lambda x: pd.Series(x).rank(pct=True).iloc[-1] if len(x) > 0 else 0.5
     ).fillna(0.5) # Fallback to 50th percentile if data is short
     

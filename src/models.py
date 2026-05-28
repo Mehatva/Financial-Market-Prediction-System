@@ -12,7 +12,7 @@ from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassif
 from sklearn.metrics import accuracy_score
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
-from candle_cnn import CandleCNNClassifier, build_image_dataset
+from src.candle_cnn import CandleCNNClassifier, build_image_dataset
 
 logger = logging.getLogger(__name__)
 
@@ -461,6 +461,10 @@ class MarketPredictor:
         X_live = X_scaled[-1].reshape(1, -1)
         X_live_pat = X_pat.iloc[-1].values.reshape(1, -1) if isinstance(X_pat, pd.DataFrame) else X_pat[-1].reshape(1, -1)
         
+        # Determine dynamic confidence threshold based on Market Regime
+        regime = X.iloc[-1]['Market_Regime'] if 'Market_Regime' in X.columns else 1
+        dynamic_threshold = 0.65 if regime != 0 else 0.75
+        
         live_results = {}
         ensemble_votes = []
         ensemble_probas = []
@@ -479,7 +483,7 @@ class MarketPredictor:
             if hasattr(model, "predict_proba"):
                 proba = model.predict_proba(X_te)[0]
                 conf = np.max(proba)
-                is_confident = conf >= self.confidence_threshold
+                is_confident = conf >= dynamic_threshold
             else:
                 conf = 0.5
                 is_confident = False
@@ -509,7 +513,7 @@ class MarketPredictor:
             live_results["Ensemble Voter"] = {
                 "prediction": live_prediction,
                 "confidence": live_confidence,
-                "is_confident": live_confidence >= self.confidence_threshold,
+                "is_confident": live_confidence >= dynamic_threshold,
                 "vote_split": f"{up_votes} UP / {down_votes} DOWN"
             }
             
@@ -588,6 +592,10 @@ class MarketPredictor:
         X_live = X_scaled[-1].reshape(1, -1)
         X_live_pat = X_pat.iloc[-1].values.reshape(1, -1) if isinstance(X_pat, pd.DataFrame) else X_pat[-1].reshape(1, -1)
         
+        # Determine dynamic confidence threshold based on Market Regime
+        regime = X.iloc[-1]['Market_Regime'] if 'Market_Regime' in X.columns else 1
+        dynamic_threshold = 0.65 if regime != 0 else 0.75
+        
         live_results = {}
         ensemble_votes = []
         ensemble_probas = []
@@ -630,7 +638,7 @@ class MarketPredictor:
                     else:
                         conf = 0.5
                         
-                is_confident = conf >= self.confidence_threshold
+                is_confident = conf >= dynamic_threshold
                 
                 live_results[name] = {
                     "prediction": int(pred),
@@ -684,7 +692,7 @@ class MarketPredictor:
             live_results["Ensemble Voter"] = {
                 "prediction": live_prediction,
                 "confidence": live_confidence,
-                "is_confident": live_confidence >= self.confidence_threshold,
+                "is_confident": live_confidence >= dynamic_threshold,
                 "vote_split": f"{up_votes} UP / {down_votes} DOWN" if not weights else "Weighted Decision"
             }
             
