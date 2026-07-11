@@ -1,12 +1,9 @@
 import os
-import json
-import requests
 import pyotp
 import logging
 import pytz
 from datetime import datetime, time as dt_time, timedelta
 from dotenv import load_dotenv
-from SmartApi import SmartConnect
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -14,10 +11,6 @@ logger = logging.getLogger(__name__)
 
 # Load .env variables
 load_dotenv()
-
-CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data_cache')
-TOKEN_FILE = os.path.join(CACHE_DIR, 'OpenAPIScripMaster.json')
-TOKEN_URL = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -92,121 +85,96 @@ def seconds_until_next_open() -> int:
     diff = (next_open - now_et).total_seconds()
     return max(int(diff), 60)
 
-_smartapi_instance = None
-_token_cache = None
+# ─────────────────────────────────────────────────────────────────────────────
+# Kotak Neo API Client (Singleton)
+# ─────────────────────────────────────────────────────────────────────────────
 
-def get_smartapi_client():
-    """Initializes and authenticates the Angel One SmartAPI client (Singleton)."""
-    global _smartapi_instance
-    
-    # Check if instance exists and is likely still active
-    if _smartapi_instance is not None:
-        try:
-            # Quick check to see if we can still fetch a minor endpoint
-            res = _smartapi_instance.rmsLimit()
-            if res.get('status'):
-                return _smartapi_instance
-            else:
-                logger.info(f"Angel One session invalid ({res.get('message', 'Expired')}). Re-authenticating...")
-                _smartapi_instance = None
-        except Exception as e:
-            logger.info(f"Cached Angel One session check failed: {e}. Re-authenticating...")
-            _smartapi_instance = None
+_kotak_instance = None
 
-    api_key = os.getenv("ANGEL_API_KEY")
-    client_code = os.getenv("ANGEL_CLIENT_CODE", os.getenv("ANGEL_CLIENT_ID"))
-    password = os.getenv("ANGEL_PASSWORD", os.getenv("ANGEL_PIN"))
-    totp_secret = os.getenv("ANGEL_TOTP_SECRET")
+def get_kotak_client():
+    """
+    Initialises and authenticates the Kotak Neo NeoAPI client (Singleton).
 
-    if not all([api_key, client_code, password, totp_secret]):
-        logger.error("Missing Angel One credentials in .env file.")
+    Auth flow:
+        1. NeoAPI(consumer_key, environment='prod')
+        2. client.totp_login(mobile_number, ucc, totp)
+        3. client.totp_validate(mpin)
+
+    Returns the authenticated NeoAPI client, or None on failure.
+    Session is re-used until an API call reports it expired, at which
+    point callers clear _kotak_instance and call this again.
+    """
+    global _kotak_instance
+
+    # Re-use existing session if present
+    if _kotak_instance is not None:
+        return _kotak_instance
+
+    try:
+        from neo_api_client import NeoAPI
+    except ImportError:
+        logger.error("neo-api-client not installed. Run: pip install neo-api-client")
         return None
 
-    # Initialize SmartConnect
-    smartApi = SmartConnect(api_key=api_key)
-    
+    consumer_key = os.getenv("KOTAK_CONSUMER_KEY")
+    mobile_number = os.getenv("KOTAK_MOBILE_NUMBER")
+    ucc           = os.getenv("KOTAK_UCC")
+    mpin          = os.getenv("KOTAK_MPIN")
+    totp_secret   = os.getenv("KOTAK_TOTP_SECRET")
+
+    if not all([consumer_key, mobile_number, ucc, mpin, totp_secret]):
+        logger.error(
+            "Missing Kotak credentials. Ensure KOTAK_CONSUMER_KEY, "
+            "KOTAK_MOBILE_NUMBER, KOTAK_UCC, KOTAK_MPIN, and "
+            "KOTAK_TOTP_SECRET are set in .env"
+        )
+        return None
+
+    # Strip country code prefix if present (Kotak expects 10-digit number)
+    mobile = mobile_number.replace("+91", "").replace("+", "").strip()
+
     try:
-        # Generate TOTP dynamically
+        client = NeoAPI(consumer_key=consumer_key, environment="prod")
+        logger.info("Kotak NeoAPI instance created.")
+
         totp = pyotp.TOTP(totp_secret).now()
-    except Exception as e:
-        logger.error(f"Failed to generate TOTP: {e}")
-        return None
+        client.totp_login(mobile_number=mobile, ucc=ucc, totp=totp)
+        logger.info("Kotak TOTP login successful.")
 
-    # Attempt to login
-    try:
-        # Pre-set IP to bypass the library's internal (and slow) IP detection
-        smartApi.clientPublicIP = "106.193.147.210" 
-        data = smartApi.generateSession(client_code, password, totp)
-        if data['status']:
-            logger.info(f"Authenticated with Angel One successfully as {client_code}.")
-            _smartapi_instance = smartApi
-            return _smartapi_instance
-        else:
-            logger.error(f"Login Failed: {data.get('message', 'Unknown Error')}")
-            return None
-    except Exception as e:
-        logger.error(f"Angel One Login Exception: {e}")
-        return None
+        client.totp_validate(mpin=mpin)
+        logger.info(f"Kotak 2FA session established for UCC: {ucc}")
 
-def fetch_instrument_tokens():
-    """Downloads the latest instrument token list from Angel One."""
-    logger.info("Downloading Angel One Instrument Master (approx 15MB)...")
-    try:
-        os.makedirs(CACHE_DIR, exist_ok=True)
-        response = requests.get(TOKEN_URL, timeout=30)
-        response.raise_for_status()
-        with open(TOKEN_FILE, 'w') as f:
-            f.write(response.text)
-        logger.info("Instrument Master saved successfully.")
+        _kotak_instance = client
+        return _kotak_instance
+
     except Exception as e:
-        logger.error(f"Failed to download Instrument Master: {e}")
+        logger.error(f"Kotak login failed: {e}")
+        _kotak_instance = None
+        return None
 
 def get_token_info(symbol: str, exchange: str = "NSE") -> str:
     """
-    Returns the token string for a given symbol and exchange.
-    Uses a global cache to avoid repeated 15MB file reads.
+    Kotak NeoAPI uses symbol strings (e.g. 'RELIANCE-EQ') directly —
+    no numeric instrument tokens are required.
+
+    This stub is kept so that any code that calls get_token_info() still
+    works. It simply returns the symbol itself so the caller can treat a
+    non-None return as 'ticker is valid'.
     """
-    global _token_cache
-    
-    # Most NSE equity symbols end in -EQ in Angel One's master list
-    if exchange == "NSE" and "-EQ" not in symbol and not symbol.endswith("NIFTY"):
-        search_symbol = f"{symbol}-EQ"
-    else:
-        search_symbol = symbol
-
-    if _token_cache is None:
-        if not os.path.exists(TOKEN_FILE):
-            fetch_instrument_tokens()
-        
-        try:
-            with open(TOKEN_FILE, 'r') as f:
-                _token_cache = json.load(f)
-        except Exception as e:
-            logger.error(f"Error reading token file: {e}")
-            return None
-
-    # Search in cache
-    try:
-        # First pass: try with EQ suffix or exact search_symbol
-        for item in _token_cache:
-            if item.get('exch_seg') == exchange and item.get('symbol') == search_symbol:
-                return item.get('token')
-                
-        # Second pass: Exact match if EQ trick failed
-        for item in _token_cache:
-            if item.get('exch_seg') == exchange and item.get('symbol') == symbol:
-                return item.get('token')
-                
+    if not symbol:
         return None
-    except Exception as e:
-        logger.error(f"Error searching token cache: {e}")
-        return None
+    # Return the EQ-suffixed symbol which Kotak uses as trading_symbol
+    if exchange == "NSE" and not symbol.endswith("-EQ") and not symbol.endswith("NIFTY"):
+        return f"{symbol}-EQ"
+    return symbol
+
 
 if __name__ == "__main__":
-    # Test script functionalities
-    client = get_smartapi_client()
+    client = get_kotak_client()
     if client:
-        print("Client is active!")
-        
-    token = get_token_info("RELIANCE", "NSE")
-    print(f"Token for RELIANCE is {token}")
+        print("Kotak client authenticated successfully!")
+        try:
+            limits = client.limits()
+            print(f"Account limits: {limits}")
+        except Exception as e:
+            print(f"Could not fetch limits: {e}")

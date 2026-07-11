@@ -10,7 +10,7 @@ requests
 matplotlib
 Pillow
 python-dotenv
-smartapi-python
+neo-api-client
 pyotp
 sqlalchemy
 psycopg2-binary

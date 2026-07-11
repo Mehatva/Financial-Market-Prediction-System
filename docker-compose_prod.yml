@@ -5,6 +5,11 @@ services:
     image: timescale/timescaledb:latest-pg16
     container_name: trading_bot_db_prod
     restart: always
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - POSTGRES_USER=ayman
       - POSTGRES_PASSWORD=${DB_PASSWORD:-trading_pass}
@@ -23,6 +28,11 @@ services:
     restart: always
     depends_on:
       - db
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     dns:
       - 8.8.8.8
       - 1.1.1.1
@@ -34,6 +44,7 @@ services:
       - DB_PASSWORD=${DB_PASSWORD:-trading_pass}
       # Pass through Angel One Credentials
       - ANGEL_API_KEY=${ANGEL_API_KEY}
+      - ANGEL_SECRET_KEY=${ANGEL_SECRET_KEY}
       - ANGEL_CLIENT_CODE=${ANGEL_CLIENT_CODE}
       - ANGEL_PASSWORD=${ANGEL_PASSWORD}
       - ANGEL_TOTP_SECRET=${ANGEL_TOTP_SECRET}
@@ -41,7 +52,7 @@ services:
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
     volumes:
       - .:/app
-    command: ["python", "src/live_trader.py"]
+    command: ["python", "aws_live_trader.py", "--live"]
 
 volumes:
   pgdata_prod:
