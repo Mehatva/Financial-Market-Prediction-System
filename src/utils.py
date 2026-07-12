@@ -130,8 +130,11 @@ def get_kotak_client():
         )
         return None
 
-    # Strip country code prefix if present (Kotak expects 10-digit number)
-    mobile = mobile_number.replace("+91", "").replace("+", "").strip()
+    # Kotak tradeApiLogin requires full international format: +91XXXXXXXXXX
+    # Do NOT strip the +91 — the API validates format strictly
+    mobile = mobile_number.strip()
+    if not mobile.startswith("+"):
+        mobile = "+" + mobile  # ensure leading +
 
     try:
         client = NeoAPI(consumer_key=consumer_key, environment="prod")

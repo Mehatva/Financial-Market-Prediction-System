@@ -25,8 +25,11 @@ def test_kotak_connection():
         )
         print("[1/3] NeoAPI instance created.")
         
-        # Remove +91 or + if present in mobile string just in case
-        mobile = mobile_number.replace("+91", "").replace("+", "")
+        # Kotak tradeApiLogin requires full international format +91XXXXXXXXXX
+        # Keep the +91 — stripping it causes a 400 'Invalid MobileNumber' error
+        mobile = mobile_number.strip()
+        if not mobile.startswith("+"):
+            mobile = "+" + mobile
         
         totp = pyotp.TOTP(totp_secret).now()
         
