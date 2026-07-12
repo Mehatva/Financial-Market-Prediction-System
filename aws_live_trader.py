@@ -111,8 +111,9 @@ class LiveTrader:
             console.print("[bold red]CRITICAL: Could not resolve tokens for ANY of the provided tickers.[/bold red]")
             sys.exit(1)
             
-        self.client = get_smartapi_client()
-        if not self.client:
+        try:
+            self.client = get_kotak_client()
+        except Exception as e:
             console.print("[bold red]CRITICAL: Failed to connect to Angel One SmartAPI. Check .env credentials.[/bold red]")
             sys.exit(1)
             
@@ -617,7 +618,7 @@ class LiveTrader:
                 err_msg = str(e).upper()
                 if any(x in err_msg for x in ["TOKEN", "SESSION", "EXPIRED", "INVALID", "AG8001"]):
                     logger.warning("Session might have expired. Triggering silent re-auth...")
-                    get_smartapi_client(force_new=True)
+                    get_kotak_client(force_new=True)
                 
                 if i == retries - 1: raise
                 wait = delay * (2 ** i)
@@ -627,7 +628,7 @@ class LiveTrader:
     async def check_system_health(self) -> bool:
         try:
             if not self.db.pool: await self.db.connect()
-            self.client = get_smartapi_client()
+            self.client = get_kotak_client()
             if not self.client:
                 await telegram_bot.send_error_alert("CRITICAL: API REPAIR FAILED", "Bot could not re-authenticate automatically.", suggested_action="Check .env credentials")
                 return False
