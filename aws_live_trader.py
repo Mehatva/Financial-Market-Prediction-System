@@ -41,7 +41,7 @@ from src.database.db_manager import DBManager
 from src.notifications import telegram_bot
 from src.utils import (
     get_kotak_client,
-    get_token_info,
+    get_token_info, get_now_ist,
     is_market_open, seconds_until_next_open, IST, is_market_holiday
 )
 from src.analysis.charges import calculate_indian_equity_charges, get_net_proceeds
