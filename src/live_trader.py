@@ -917,20 +917,16 @@ class LiveTrader:
                 return self._cached_account_info
 
             rms = self.client.limits()
-            # Kotak NeoAPI limits() response: {"data": {"Net": "...", "utilisedAmount": "...", ...}}
-            data = {}
-            if isinstance(rms, dict):
-                data = rms.get('data') or rms  # some versions return fields at top level
-            # Kotak key: "Net" (capital N); fallback to Angel One keys for safety
-            cash = float(
-                data.get('Net', data.get('net', data.get('cash', 0))) or 0
-            )
-            utilized = float(
-                data.get('utilisedAmount', data.get('utiliseddebits', data.get('margin_used', 0))) or 0
-            )
-            # Kotak does not always return M2M fields; default to 0
-            m2m_unreal = float(data.get('UnrealisedMTM', data.get('m2munrealized', 0)) or 0)
-            m2m_real   = float(data.get('RealisedMTM',   data.get('m2mrealized',   0)) or 0)
+            # Kotak NeoAPI limits() returns a flat dict (NOT nested under 'data'):
+            # {'Net': '...', 'MarginUsed': '...', 'UnrealizedMtomPrsnt': '...', ...}
+            data = rms if isinstance(rms, dict) else {}
+            # Available cash
+            cash = float(data.get('Net', 0) or 0)
+            # Margin utilised
+            utilized = float(data.get('MarginUsed', data.get('AmountUtilizedPrsnt', 0)) or 0)
+            # M2M
+            m2m_unreal = float(data.get('UnrealizedMtomPrsnt', data.get('UnrealizedMtomPrsnt', 0)) or 0)
+            m2m_real   = float(data.get('RealizedMtomPrsnt',   0) or 0)
             equity = cash + utilized + m2m_unreal + m2m_real
 
             leverage = self.get_adaptive_params(equity)["leverage"]
