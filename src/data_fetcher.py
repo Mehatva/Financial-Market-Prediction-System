@@ -5,9 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 import pytz
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
-from SmartApi import SmartConnect
-
-from src.utils import get_smartapi_client, get_token_info
+from src.utils import get_kotak_client, get_token_info
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -78,7 +76,7 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h", for
         
         client = None
         if token:
-            client = get_smartapi_client()
+            client = get_kotak_client()
             
         if client:
             angel_interval = _map_interval(interval)
