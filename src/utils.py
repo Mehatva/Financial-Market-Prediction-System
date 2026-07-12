@@ -138,10 +138,28 @@ def get_kotak_client():
         logger.info("Kotak NeoAPI instance created.")
 
         totp = pyotp.TOTP(totp_secret).now()
-        client.totp_login(mobile_number=mobile, ucc=ucc, totp=totp)
+        login_resp = client.totp_login(mobile_number=mobile, ucc=ucc, totp=totp)
+
+        # totp_login does NOT raise on failure — check explicitly
+        if isinstance(login_resp, dict) and login_resp.get("error"):
+            errs = login_resp["error"]
+            logger.error(f"Kotak totp_login rejected: {errs}")
+            logger.error(
+                "→ Likely cause: expired/invalid KOTAK_CONSUMER_KEY. "
+                "Regenerate it at https://developer.kotaksecurities.com"
+            )
+            _kotak_instance = None
+            return None
         logger.info("Kotak TOTP login successful.")
 
-        client.totp_validate(mpin=mpin)
+        validate_resp = client.totp_validate(mpin=mpin)
+
+        # totp_validate does NOT raise on failure — check explicitly
+        if isinstance(validate_resp, dict) and validate_resp.get("error"):
+            errs = validate_resp["error"]
+            logger.error(f"Kotak totp_validate rejected: {errs}")
+            _kotak_instance = None
+            return None
         logger.info(f"Kotak 2FA session established for UCC: {ucc}")
 
         _kotak_instance = client
