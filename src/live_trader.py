@@ -426,28 +426,28 @@ class LiveTrader:
                                 # Kotak field names: buyavgprc / sellavgprc
                                 avg_price_key = "buyavgprc" if side == "LONG" else "sellavgprc"
                                 entry_price = float(p.get(avg_price_key, p.get("netprc", p.get("ltp", 0))) or 0)
-                                    
-                                    # Insert into DB
-                                    ticker_id_rec = await self.db.pool.fetchval("SELECT id FROM tickers WHERE symbol = $1", sym)
-                                    if ticker_id_rec:
-                                        new_id = await self.db.record_trade(
-                                            ticker_id_rec, side, qty, entry_price, 0.0, 0.0,
-                                            status="OPEN", portfolio_type="LIVE", entry_charges=0.0, leverage=3
-                                        )
-                                        # Adopt into memory immediately
-                                        self.positions[sym] = {
-                                            "id": new_id,
-                                            "qty": qty,
-                                            "entry_price": entry_price,
-                                            "type": side,
-                                            "sl": 0.0,
-                                            "tp": 0.0,
-                                            "entry_time": get_now_ist(),
-                                            "entry_charges": 0.0,
-                                            "best_price": entry_price,
-                                            "leverage": 3
-                                        }
-                                        logger.info(f"✔ Adopted ghost trade {sym} successfully into LIVE portfolio.")
+                                
+                                # Insert into DB
+                                ticker_id_rec = await self.db.pool.fetchval("SELECT id FROM tickers WHERE symbol = $1", sym)
+                                if ticker_id_rec:
+                                    new_id = await self.db.record_trade(
+                                        ticker_id_rec, side, qty, entry_price, 0.0, 0.0,
+                                        status="OPEN", portfolio_type="LIVE", entry_charges=0.0, leverage=3
+                                    )
+                                    # Adopt into memory immediately
+                                    self.positions[sym] = {
+                                        "id": new_id,
+                                        "qty": qty,
+                                        "entry_price": entry_price,
+                                        "type": side,
+                                        "sl": 0.0,
+                                        "tp": 0.0,
+                                        "entry_time": get_now_ist(),
+                                        "entry_charges": 0.0,
+                                        "best_price": entry_price,
+                                        "leverage": 3
+                                    }
+                                    logger.info(f"✔ Adopted ghost trade {sym} successfully into LIVE portfolio.")
                 except Exception as ex:
                     logger.error(f"Broker Reconciliation failed: {ex}")
 
