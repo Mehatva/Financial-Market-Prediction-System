@@ -68,10 +68,41 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h", for
     Fetches historical stock data.
     Tries Angel One SmartAPI first, fallbacks to yfinance on failure or if force_yf is True.
     """
-    # FALLBACK TO YFINANCE (Kotak NeoAPI lacks historical candle endpoints)
+    # FALLBACK 1: TRADINGVIEW (tvDatafeed)
+    tv_ticker = ticker.replace('.NS', '')
+    logger.info(f"Fetching data from TradingView for {tv_ticker}...")
+    try:
+        from tvDatafeed import TvDatafeed, Interval
+        tv = TvDatafeed()
+        # Map our interval to TvDatafeed intervals
+        interval_map = {
+            "1m": Interval.in_1_minute,
+            "5m": Interval.in_5_minute,
+            "15m": Interval.in_15_minute,
+            "30m": Interval.in_30_minute,
+            "1h": Interval.in_1_hour,
+            "1d": Interval.in_daily
+        }
+        tv_interval = interval_map.get(interval, Interval.in_1_hour)
+        
+        # 60 days * ~25 bars/day for 15m = 1500 bars. We'll pull 2000 to be safe.
+        n_bars = 2000 if interval in ["15m", "5m", "1m"] else 500
+        
+        df_tv = tv.get_hist(symbol=tv_ticker, exchange="NSE", interval=tv_interval, n_bars=n_bars)
+        if df_tv is not None and not df_tv.empty:
+            df_tv = df_tv.reset_index()
+            df_tv.rename(columns={'datetime': 'Datetime', 'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close', 'volume': 'Volume'}, inplace=True)
+            df_tv['Datetime'] = pd.to_datetime(df_tv['Datetime'], utc=True)
+            df_tv.set_index('Datetime', inplace=True)
+            cols = ['Open', 'High', 'Low', 'Close', 'Volume']
+            df_tv = df_tv[cols]
+            return _add_market_context(df_tv, period, interval)
+        else:
+            logger.warning(f"TradingView returned empty for {tv_ticker}, falling back to yfinance.")
+    except Exception as e:
+        logger.error(f"TradingView fetch failed for {tv_ticker}: {e}. Falling back to yfinance.")
 
-    # FALLBACK TO YFINANCE
-    # Indian stocks need .NS suffix for yfinance
+    # FALLBACK 2: YFINANCE
     yf_ticker = f"{ticker}.NS" if "." not in ticker else ticker
     logger.info(f"Fetching data from yfinance for {yf_ticker}...")
     import time
@@ -88,7 +119,6 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h", for
         df_yf['Datetime'] = pd.to_datetime(df_yf['Datetime'], utc=True)
         df_yf.set_index('Datetime', inplace=True)
         
-        # Ensure column names match
         cols = ['Open', 'High', 'Low', 'Close', 'Volume']
         df_yf = df_yf[cols]
         

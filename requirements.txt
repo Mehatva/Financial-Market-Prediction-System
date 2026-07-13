@@ -21,3 +21,4 @@ curl_cffi
 logzero
 websocket-client
 httpx
+git+https://github.com/rongardF/tvdatafeed.git
