@@ -487,7 +487,7 @@ class LiveTrader:
         exchange_orders = {}
         if not self.paper_mode:
             try:
-                res = await self._retry_wrapper(self.client.orderBook)
+                res = await self._retry_wrapper(self.client.order_history)
                 if res and res.get("status") and "data" in res:
                     for o in res["data"]:
                         oid = o.get("orderid")

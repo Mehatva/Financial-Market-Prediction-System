@@ -19,7 +19,7 @@ def compute_rsi(data: pd.Series, window: int = 14) -> pd.Series:
 
 def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
                  move_threshold: float = 0.005, timeframe: str = "daily",
-                 is_live: bool = False) -> pd.DataFrame:
+                 is_live: bool = False, market_data: dict = None) -> pd.DataFrame:
     """
     Adds advanced technical indicator features and the target variable to the DataFrame.
 
@@ -35,11 +35,16 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     logger.info(f"Starting feature engineering for timeframe='{timeframe}'...")
     data = df.copy()
 
-    # ── Timeframe-aware window scaling ───────────────────────────────────────
     # Daily:  SMA_20  = 20 days     | Hourly: ~140 hourly bars ≈ 3 calendar weeks
     # Daily:  SMA_50  = 50 days     | Hourly: ~350 hourly bars
     # We use a sensible scale factor: 1 trading day ≈ 7 hourly bars (6.5h rounded)
-    W = 7 if timeframe == "hourly" else 1    # window multiplier
+    # For 15m data in Indian markets: 6 hours 15 mins = 25 bars per day.
+    if timeframe == "15m":
+        W = 25
+    elif timeframe == "hourly":
+        W = 7
+    else:
+        W = 1
 
     # 1. Moving Averages
     data['SMA_20'] = data['Close'].rolling(window=20 * W).mean()
@@ -103,6 +108,12 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     data['Volume_Spike_Ratio'] = data['Volume'] / (vol_mean_20 + 1e-9)
     
     # d. Sector Correlation & Relative Strength (if index data merged)
+    if market_data and market_data.get("NIFTY") is not None and not market_data["NIFTY"].empty:
+        nifty_df = market_data["NIFTY"]
+        nifty_aligned = nifty_df['Close'].reindex(data.index, method='ffill')
+        data['SPY_Close'] = nifty_aligned
+        data['SPY_Return'] = nifty_aligned.pct_change()
+
     if 'SPY_Return' in data.columns:
         # 20-period rolling Beta to Index
         cov = data['Daily_Return'].rolling(window=20 * W).cov(data['SPY_Return'])
@@ -116,6 +127,21 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
         data['Sector_Beta'] = 1.0
         data['Relative_Strength_vs_Index'] = 0.0
         data['Sector_Momentum_Lag_1'] = 0.0
+        if 'SPY_Close' not in data.columns:
+            data['SPY_Close'] = 0.0
+        if 'SPY_Return' not in data.columns:
+            data['SPY_Return'] = 0.0
+
+    # e. India VIX Integration
+    if market_data and market_data.get("VIX") is not None and not market_data["VIX"].empty:
+        vix_df = market_data["VIX"]
+        data['VIX_Close'] = vix_df['Close'].reindex(data.index, method='ffill')
+        data['VIX_Spike'] = data['VIX_Close'] / (data['VIX_Close'].rolling(window=20 * W).mean() + 1e-9)
+    elif 'VIX_Close' in data.columns:
+        data['VIX_Spike'] = data['VIX_Close'] / (data['VIX_Close'].rolling(window=20 * W).mean() + 1e-9)
+    else:
+        data['VIX_Close'] = 15.0
+        data['VIX_Spike'] = 1.0
 
     # 4. Filtered Momentum
     data['ROC_10'] = data['Close'].pct_change(periods=10 * W)
@@ -134,8 +160,8 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     data = add_candle_pattern_features(data)
 
     # 7. MARKET REGIME DETECTION (Volatility Percentile)
-    # Calculate a rolling 30-day (approx 1.5 months) volatility percentile
-    vol_window = 30 * W
+    # Calculate a rolling 10-day volatility percentile (reduced from 30 to fit yfinance limits)
+    vol_window = 10 * W
     data['Vol_30'] = data['Daily_Return'].rolling(window=vol_window).std()
     
     # We use a rolling rank to get the percentile
@@ -153,7 +179,13 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     # before a stop loss within a specific time horizon.
     profit_target = 0.015  # 1.5%
     stop_loss = 0.010      # 1.0%
-    horizon = 24 if timeframe == "hourly" else 5  # 24 hours or 5 days
+    
+    if timeframe == "15m":
+        horizon = 75 # 3 days (25 bars/day)
+    elif timeframe == "hourly":
+        horizon = 24 # 3.4 days (7 bars/day)
+    else:
+        horizon = 5  # 5 days
     
     # Store future high/low returns
     future_high_returns = pd.DataFrame({i: (data['High'].shift(-i) - data['Close']) / data['Close'] for i in range(1, horizon+1)})
