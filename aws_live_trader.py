@@ -683,13 +683,15 @@ class LiveTrader:
             info = self.angel_info.get(ticker)
             if not info: return 0.0
             await asyncio.sleep(0.35) # Rate limit
-            res = await asyncio.to_thread(self.client.ltpData, "NSE", info["symbol"], info["token"])
-            if res and res.get('status'): 
-                price = float(res['data']['ltp'])
+            # Kotak NeoAPI live price fetch
+            payload = [{"instrument_token": str(info["token"]), "exchange_segment": "nse_cm"}]
+            res = await asyncio.to_thread(self.client.quotes, instrument_tokens=payload)
+            if res and isinstance(res, list) and len(res) > 0:
+                price = float(res[0].get('ltp', 0.0))
                 if price > 0: return price
                 
             # YFINANCE FALLBACK
-            logger.warning(f"Angel One LTP missing or 0.0 for {ticker}. Attempting yfinance fallback...")
+            logger.warning(f"Kotak LTP missing or 0.0 for {ticker}. Attempting yfinance fallback...")
             yf_ticker = f"{ticker}.NS" if "." not in ticker else ticker
             ticker_obj = yf.Ticker(yf_ticker)
             

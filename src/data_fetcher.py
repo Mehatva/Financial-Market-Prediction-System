@@ -68,51 +68,14 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h", for
     Fetches historical stock data.
     Tries Angel One SmartAPI first, fallbacks to yfinance on failure or if force_yf is True.
     """
-    if not force_yf:
-        logger.info(f"Attempting to fetch data from Angel One for {ticker}...")
-        # 1. Clean ticker name from yfinance format (e.g. RELIANCE.NS -> RELIANCE)
-        angel_ticker = ticker.split('.')[0] if '.' in ticker else ticker
-        token = get_token_info(angel_ticker, "NSE")
-        
-        client = None
-        if token:
-            client = get_kotak_client()
-            
-        if client:
-            angel_interval = _map_interval(interval)
-            from_date_str, to_date_str = _parse_period_to_dates(period)
-            
-            request_params = {
-                "exchange": "NSE",
-                "symboltoken": token,
-                "interval": angel_interval,
-                "fromdate": from_date_str,
-                "todate": to_date_str
-            }
-            
-            try:
-                import time
-                time.sleep(0.5) # Throttle Angel One requests
-                response = client.getCandleData(request_params)
-                if response and response.get('status') and response.get('data'):
-                    data = response['data']
-                    df_new = pd.DataFrame(data, columns=["Datetime", "Open", "High", "Low", "Close", "Volume"])
-                    df_new['Datetime'] = pd.to_datetime(df_new['Datetime'], utc=True)
-                    df_new.set_index('Datetime', inplace=True)
-                    df_new.sort_index(inplace=True)
-                    logger.info(f"Fetched {len(df_new)} rows from Angel One API.")
-                    
-                    # Fetch context data and merge (existing logic)
-                    return _add_market_context(df_new, period, interval)
-                else:
-                    logger.warning(f"Angel API returned no data: {response}")
-            except Exception as e:
-                logger.error(f"Angel One getCandleData failed: {e}")
+    # FALLBACK TO YFINANCE (Kotak NeoAPI lacks historical candle endpoints)
 
     # FALLBACK TO YFINANCE
     # Indian stocks need .NS suffix for yfinance
     yf_ticker = f"{ticker}.NS" if "." not in ticker else ticker
     logger.info(f"Fetching data from yfinance for {yf_ticker}...")
+    import time
+    time.sleep(1.2) # Prevent yfinance rate limit (429 Too Many Requests)
     try:
         df_yf = yf.Ticker(yf_ticker).history(period=period, interval=interval)
         if df_yf.empty:
