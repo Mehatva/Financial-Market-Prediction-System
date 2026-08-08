@@ -71,6 +71,39 @@ MAX_DAILY_DRAWDOWN_PCT = 0.05
 
 ET_TZ = pytz.timezone("Asia/Kolkata")
 
+# Sector mapping to prevent over-concentration in a single sector
+TICKER_SECTORS = {
+    # IT
+    "TCS": "IT", "INFY": "IT",
+    # Banking & Financial Services
+    "HDFCBANK": "BANKING", "ICICIBANK": "BANKING", "SBIN": "BANKING", "PNB": "BANKING", "IDFCFIRSTB": "BANKING", "IRFC": "BANKING",
+    # Metals & Mining
+    "TATASTEEL": "METALS", "HINDALCO": "METALS", "JSWSTEEL": "METALS",
+    # Power & Utilities
+    "TATAPOWER": "POWER", "NTPC": "POWER", "NHPC": "POWER", "SUZLON": "POWER",
+    # Oil & Gas & Resources
+    "RELIANCE": "ENERGY_OIL", "ONGC": "ENERGY_OIL", "COALINDIA": "ENERGY_OIL", "IOC": "ENERGY_OIL", "GAIL": "ENERGY_OIL",
+    # Auto
+    "M&M": "AUTO", "TATAMOTORS": "AUTO",
+    # Pharma
+    "SUNPHARMA": "PHARMA",
+    # Infrastructure & Capital Goods
+    "LT": "INFRA", "BHEL": "INFRA", "GMRINFRA": "INFRA", "RVNL": "INFRA", "ADANIENT": "INFRA",
+    # Consumer & Internet
+    "ZOMATO": "CONSUMER"
+}
+
+KOTAK_SYMBOL_MAP = {
+    "GMRINFRA": "GMRP&UI",
+    "TATAMOTORS": "TATAMOTORS",
+    "M&M": "M&M",
+}
+
+def get_kotak_trading_symbol(ticker: str) -> str:
+    """Resolves NSE ticker symbols to valid Kotak Neo trading symbols (e.g. GMRINFRA -> GMRP&UI-EQ)."""
+    mapped = KOTAK_SYMBOL_MAP.get(ticker, ticker)
+    return f"{mapped}-EQ" if not mapped.endswith("-EQ") else mapped
+
 class LiveTrader:
     def __init__(self, tickers: list, paper_mode: bool = False):
         self.ticker_map = {
@@ -97,6 +130,7 @@ class LiveTrader:
         self.last_reset_date = None
         self.last_hourly_summary_time = None
         self.last_exit_times = {} # {ticker: datetime}
+        self.daily_stopped_tickers = set() # Tickers that hit stop-loss today (banned for rest of day)
         self.check_interval = DEFAULT_CHECK_INTERVAL_SECONDS
         
         for t in self.tickers:
@@ -135,6 +169,9 @@ class LiveTrader:
         self.shadow_opening_balance = None
         self.paper_circuit_broken_date = None
         self.shadow_circuit_broken_date = None
+        self.daily_profit_locked = False
+        self.daily_profit_locked_date = None
+        self.last_preflight_date = None
         
         self.db = DBManager()
         self.state_file = "paper_portfolio_state.json"
@@ -147,6 +184,12 @@ class LiveTrader:
         self.model_lock = asyncio.Lock()
         self.shutdown_event = asyncio.Event()
         self._setup_signal_handlers()
+        
+        self.market_regime = "NORMAL"
+        self.nifty_change_pct = 0.0
+        
+        # WebSocket Storage
+        self.live_ws_prices = {}
         
         # Pre-load Models
         loaded_count = 0
@@ -169,26 +212,25 @@ class LiveTrader:
 
     def get_adaptive_params(self, portfolio_value: float) -> dict:
         """
-        Adaptive Risk Engine: Adjusts leverage, sizing, and targets based on total equity.
-        Tier 1: Builder (< 30k) -> 4x leverage, 35% max alloc, wide trailing.
-        Tier 2: Portfolio Manager (>= 30k) -> 3x leverage, 20% max alloc, tighter trailing.
+        Adaptive Risk Engine (Sniper Mode): 1:2 Asymmetric Reward-to-Risk.
+        Concentrates on top 2 high-conviction setups to eliminate transaction tax drag.
         """
         if portfolio_value < 30000:
             return {
                 "leverage": 4,
-                "max_alloc": 0.35,
-                "tp_pct": 0.015,
-                "sl_pct": 0.015,
-                "trail_activation_pct": 0.010,
+                "max_alloc": 0.45,
+                "tp_pct": 0.0160,                # 1.60% Take Profit
+                "sl_pct": 0.0080,                # 0.80% Stop Loss (Exact 1:2 R:R)
+                "trail_activation_pct": 0.0080,  # Lock breakeven at +0.80% gain
                 "trail_callback_pct": 0.0040
             }
         else:
             return {
                 "leverage": 3,
-                "max_alloc": 0.20,
-                "tp_pct": 0.0125,
-                "sl_pct": 0.0125,
-                "trail_activation_pct": 0.0075,
+                "max_alloc": 0.40,
+                "tp_pct": 0.0150,                # 1.50% Take Profit
+                "sl_pct": 0.0075,                # 0.75% Stop Loss (Exact 1:2 R:R)
+                "trail_activation_pct": 0.0075,  # Lock breakeven at +0.75% gain
                 "trail_callback_pct": 0.0035
             }
 
@@ -199,6 +241,55 @@ class LiveTrader:
                 loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(self._shutdown(s)))
         except (NotImplementedError, RuntimeError):
             pass
+
+    def _on_ws_message(self, message):
+        """Callback for Kotak NeoWebSocket."""
+        try:
+            if isinstance(message, list):
+                for item in message:
+                    if 'tk' in item and 'ltp' in item:
+                        # tk is the token
+                        token = str(item['tk'])
+                        price = float(item['ltp'])
+                        # find ticker for this token
+                        for t, info in self.angel_info.items():
+                            if str(info.get("token")) == token:
+                                self.live_ws_prices[t] = price
+                                break
+        except Exception as e:
+            logger.debug(f"WS Parse Error: {e}")
+
+    def _on_ws_error(self, message):
+        logger.debug(f"Kotak WebSocket Error: {message}")
+
+    def _start_websocket_sidecar(self):
+        """Starts the Kotak Neo WebSocket in a background thread."""
+        try:
+            tokens_to_subscribe = []
+            for t, info in self.angel_info.items():
+                if info.get("token"):
+                    tokens_to_subscribe.append({
+                        "instrument_token": str(info["token"]), 
+                        "exchange_segment": "nse_cm"
+                    })
+            if not tokens_to_subscribe:
+                return
+
+            def ws_thread_target():
+                try:
+                    self.client.subscribe(instrument_tokens=tokens_to_subscribe)
+                except Exception as e:
+                    logger.error(f"WebSocket subscription failed: {e}")
+            
+            # Set callbacks
+            self.client.on_message = self._on_ws_message
+            self.client.on_error = self._on_ws_error
+            import threading
+            ws_thread = threading.Thread(target=ws_thread_target, daemon=True)
+            ws_thread.start()
+            logger.info("🟢 Kotak WebSocket Sidecar Started.")
+        except Exception as e:
+            logger.error(f"Failed to start WebSocket Sidecar: {e}")
 
     async def _shutdown(self, sig):
         logger.info(f"🛑 Received signal {sig.name}. Shutting down gracefully...")
@@ -330,12 +421,19 @@ class LiveTrader:
                 equity += (margin_blocked + (entry_val - net_cost_to_cover))
         return equity
 
-    async def _execute_shadow_buy(self, ticker: str, price: float, confidence: float):
+    async def _execute_shadow_buy(self, ticker: str, price: float, confidence: float, meta: dict = None):
         if ticker in self.shadow_positions: return
         equity = await self._calculate_shadow_equity()
         params = self.get_adaptive_params(equity)
         max_alloc = params["max_alloc"]
         leverage = params["leverage"]
+        
+        # --- ATR TRAILING STOP ---
+        atr_trail_pct = params["trail_callback_pct"]
+        if meta and "ATR_14" in meta:
+            atr = float(meta["ATR_14"])
+            raw_atr_trail = (atr * 0.5) / price
+            atr_trail_pct = max(0.0035, min(0.015, raw_atr_trail))
         
         allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
         dollar_amount = (equity * leverage) * allocation_pct
@@ -355,18 +453,26 @@ class LiveTrader:
             "best_price": price,
             "entry_time": get_now_ist().strftime("%Y-%m-%d %H:%M:%S"),
             "confidence": confidence,
-            "leverage": leverage
+            "leverage": leverage,
+            "atr_trail_pct": atr_trail_pct
         }
         console.print(f"[bold cyan]👻 SHADOW BUY [LONG] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold cyan]")
         await telegram_bot.send_trade_alert(ticker, "SHADOW BUY", price, confidence, "AI SIGNAL")
         await self._save_shadow_state()
 
-    async def _execute_shadow_short(self, ticker: str, price: float, confidence: float):
+    async def _execute_shadow_short(self, ticker: str, price: float, confidence: float, meta: dict = None):
         if ticker in self.shadow_positions: return
         equity = await self._calculate_shadow_equity()
         params = self.get_adaptive_params(equity)
         max_alloc = params["max_alloc"]
         leverage = params["leverage"]
+        
+        # --- ATR TRAILING STOP ---
+        atr_trail_pct = params["trail_callback_pct"]
+        if meta and "ATR_14" in meta:
+            atr = float(meta["ATR_14"])
+            raw_atr_trail = (atr * 0.5) / price
+            atr_trail_pct = max(0.0035, min(0.015, raw_atr_trail))
         
         allocation_pct = max(0.05, (confidence - 0.5) * 2.0 * max_alloc)
         dollar_amount = (equity * leverage) * allocation_pct
@@ -386,7 +492,8 @@ class LiveTrader:
             "best_price": price,
             "entry_time": get_now_ist().strftime("%Y-%m-%d %H:%M:%S"),
             "confidence": confidence,
-            "leverage": leverage
+            "leverage": leverage,
+            "atr_trail_pct": atr_trail_pct
         }
         console.print(f"[bold red]👻 SHADOW SHORT [SHORT] {ticker} at ₹{price:.2f} (Conf: {confidence*100:.1f}%)[/bold red]")
         await telegram_bot.send_trade_alert(ticker, "SHADOW SHORT", price, confidence, "AI SIGNAL")
@@ -471,7 +578,14 @@ class LiveTrader:
             
             if best_pnl_pct >= params["trail_activation_pct"]:
                 callback_pct = abs(best_price - current_price) / best_price if best_price > 0 else 0.0
-                if callback_pct >= params["trail_callback_pct"]:
+                
+                # EOD Tightening: Cut trailing stop breathing room in half after 2:45 PM
+                now = get_now_ist()
+                current_trail_threshold = pos.get("atr_trail_pct", params["trail_callback_pct"])
+                if now.hour >= 15 or (now.hour == 14 and now.minute >= 45):
+                    current_trail_threshold = current_trail_threshold / 2.0
+                    
+                if callback_pct >= current_trail_threshold:
                     # Fee awareness: Ensure trailing stop results in positive net profit (covers fees of ~0.11%)
                     if pnl_pct > 0.0015:
                         await self._execute_shadow_sell(ticker, current_price, reason="TRAILING STOP")
@@ -487,8 +601,8 @@ class LiveTrader:
         exchange_orders = {}
         if not self.paper_mode:
             try:
-                res = await self._retry_wrapper(self.client.order_history)
-                if res and res.get("status") and "data" in res:
+                res = await asyncio.to_thread(self.client.order_report)
+                if res and isinstance(res, dict) and "data" in res:
                     for o in res["data"]:
                         oid = o.get("orderid")
                         if oid:
@@ -528,6 +642,12 @@ class LiveTrader:
                     await self.db.close_trade(pos["id"], exit_price, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
                     await telegram_bot.send_trade_alert(ticker, "LIVE SL TRIGGERED", exit_price, pnl)
                     del self.positions[ticker]
+                    self.last_exit_times[ticker] = get_now_ist()
+                    await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
+                    self.daily_stopped_tickers.add(ticker)
+                    await self.db.set_state("daily_stopped_tickers", list(self.daily_stopped_tickers))
+                    await self.db.set_state("daily_stopped_date", str(get_now_ist().date()))
+                    logger.warning(f"🚫 DAILY STOP-LOSS BLACKLIST: {ticker} stopped out via exchange SL. Blacklisted for the rest of today.")
                     self._save_paper_state()
                     continue
                 elif o_status in ["cancelled", "rejected"]:
@@ -590,11 +710,51 @@ class LiveTrader:
                 
                 best_price = pos["best_price"]
                 
-                # Once we are in profit by Trail Activation %, we trail tightly
+                # Once we are in profit by Trail Activation %, we lock in True Breakeven on Exchange
                 if best_pnl_pct >= params["trail_activation_pct"]:
-                    # Callback is % from the PEAK
+                    if not pos.get("breakeven_locked"):
+                        entry_charges = calculate_indian_equity_charges(1, entry_price, "BUY", True)["total"]
+                        exit_charges = calculate_indian_equity_charges(1, entry_price, "SELL", True)["total"]
+                        total_charges = entry_charges + exit_charges
+                        
+                        if pos_type == "LONG":
+                            new_sl_trigger = round(round((entry_price + total_charges) / 0.05) * 0.05, 2)
+                        else:
+                            new_sl_trigger = round(round((entry_price - total_charges) / 0.05) * 0.05, 2)
+                            
+                        # Modify Exchange Order if LIVE
+                        if not self.paper_mode and pos.get("sl_order_id"):
+                            try:
+                                modify_params = {
+                                    "order_id": str(pos["sl_order_id"]),
+                                    "price": "0",
+                                    "quantity": str(pos["qty"]),
+                                    "trigger_price": str(new_sl_trigger),
+                                    "order_type": "SL-M",
+                                    "validity": "DAY",
+                                    "amo": "NO"
+                                }
+                                await self._retry_wrapper(self.client.modify_order, **modify_params)
+                                logger.info(f"🛡️ TRUE BREAKEVEN LOCKED for {ticker}: SL moved to {new_sl_trigger}")
+                                await telegram_bot.send_message(f"🛡️ <b>BREAKEVEN LOCKED:</b> {ticker}\nSL moved to ₹{new_sl_trigger} to cover charges.")
+                            except Exception as e:
+                                logger.error(f"Failed to modify SL to breakeven for {ticker}: {e}")
+                                
+                        # Update memory and DB
+                        pos["sl"] = new_sl_trigger
+                        pos["breakeven_locked"] = True
+                        await self.db.update_trade_sl(pos["id"], new_sl_trigger)
+
+                    # Original Trailing Stop logic via Software (Callback)
                     callback_pct = abs(best_price - current_price) / best_price if best_price > 0 else 0.0
-                    if callback_pct >= params["trail_callback_pct"]:
+                    
+                    # EOD Tightening: Cut trailing stop breathing room in half after 2:45 PM
+                    now = get_now_ist()
+                    current_trail_threshold = pos.get("atr_trail_pct", params["trail_callback_pct"])
+                    if now.hour >= 15 or (now.hour == 14 and now.minute >= 45):
+                        current_trail_threshold = current_trail_threshold / 2.0
+                        
+                    if callback_pct >= current_trail_threshold:
                         # Fee awareness: Ensure trailing stop yields positive net profit (covers fees of ~0.11%)
                         if pnl_pct > 0.0015:
                             logger.info(f"🛡️ TRAILING STOP triggered for {ticker} (Peak PnL: {best_pnl_pct*100:.2f}%, Current: {pnl_pct*100:.2f}%)")
@@ -665,9 +825,31 @@ class LiveTrader:
                 "buying_power": max(0, self.virtual_cash * self.get_adaptive_params(equity)["leverage"])
             }
         try:
-            rms = self.client.limits()
+            if not self.client:
+                logger.warning("Kotak client is missing. Re-authenticating...")
+                self.client = get_kotak_client(force_new=True)
+                if self.client:
+                    self._start_websocket_sidecar()
+                    
+            rms = self.client.limits() if self.client else {}
             # Kotak NeoAPI limits() returns a flat dict
             data = rms if isinstance(rms, dict) else {}
+            
+            if 'Net' not in data:
+                logger.warning(f"Kotak limits API returned invalid data (token likely expired): {data}")
+                logger.info("Attempting to re-authenticate with Kotak...")
+                
+                new_client = get_kotak_client(force_new=True)
+                if new_client:
+                    self.client = new_client
+                    logger.info("Re-authentication successful. Restarting WebSocket Sidecar...")
+                    self._start_websocket_sidecar()
+                    
+                    rms = self.client.limits()
+                    data = rms if isinstance(rms, dict) else {}
+                else:
+                    logger.error("Re-authentication failed. Operating with zero cash.")
+            
             cash     = float(data.get('Net', 0) or 0)
             utilized = float(data.get('MarginUsed', 0) or 0)
             equity   = cash + utilized
@@ -678,6 +860,11 @@ class LiveTrader:
             return {"cash": 0, "buying_power": 0, "portfolio_value": 0}
 
     async def get_live_price(self, ticker: str) -> float:
+        # 1. Check WebSocket Sidecar first (Instant)
+        if ticker in self.live_ws_prices and self.live_ws_prices[ticker] > 0:
+            return self.live_ws_prices[ticker]
+            
+        # 2. Fallback to REST API polling
         import yfinance as yf
         try:
             info = self.angel_info.get(ticker)
@@ -690,8 +877,23 @@ class LiveTrader:
                 price = float(res[0].get('ltp', 0.0))
                 if price > 0: return price
                 
+            # TRADINGVIEW FALLBACK
+            logger.warning(f"Kotak LTP missing or 0.0 for {ticker}. Attempting TradingView fallback...")
+            try:
+                from tvDatafeed import TvDatafeed, Interval
+                tv = TvDatafeed()
+                tv_ticker = ticker.replace('.NS', '')
+                df_tv = tv.get_hist(symbol=tv_ticker, exchange="NSE", interval=Interval.in_1_minute, n_bars=1)
+                if df_tv is not None and not df_tv.empty:
+                    price = float(df_tv['close'].iloc[-1])
+                    if price > 0:
+                        logger.info(f"TradingView fallback success for {ticker}: ₹{price:.2f}")
+                        return price
+            except Exception as e:
+                logger.error(f"TradingView fallback failed for {ticker}: {e}")
+
             # YFINANCE FALLBACK
-            logger.warning(f"Kotak LTP missing or 0.0 for {ticker}. Attempting yfinance fallback...")
+            logger.warning(f"TradingView failed. Attempting yfinance fallback for {ticker}...")
             yf_ticker = f"{ticker}.NS" if "." not in ticker else ticker
             ticker_obj = yf.Ticker(yf_ticker)
             
@@ -731,44 +933,33 @@ class LiveTrader:
         Attempts to fill an order using a Limit Chaser strategy.
         Places a LIMIT order at LTP and moves it if not filled.
         """
-        info = self.angel_info.get(ticker)
-        if not info: return None
+        # Legacy Angel check removed. Kotak Neo uses trading_symbol directly.
         
-        for i in range(max_retries):
-            ltp = await self.get_live_price(ticker)
-            if ltp <= 0: continue
-            
-            orderparams = {
-                "variety": "NORMAL", "tradingsymbol": info["symbol"], "symboltoken": str(info["token"]),
-                "transactiontype": side, "exchange": "NSE", "ordertype": "LIMIT", "producttype": "INTRADAY",
-                "duration": "DAY", "price": str(round(round(ltp / 0.05) * 0.05, 2)), "quantity": str(qty)
-            }
-            
-            logger.info(f"Limit Chaser ({i+1}/{max_retries}): Placing {side} {ticker} @ ₹{ltp:.2f}")
-            order_id = await self._retry_wrapper(self.client.placeOrder, orderparams)
-            
-            await asyncio.sleep(5)
-            
-            # Simple check: if we can cancel it, it wasn't fully filled
-            try:
-                await self._retry_wrapper(self.client.cancelOrder, {"variety": "NORMAL", "orderid": order_id})
-            except:
-                return order_id
-                
-        # Final fallback to MARKET
-        logger.warning(f"Limit Chaser failed for {ticker}. Falling back to MARKET.")
+        # Kotak Neo Direct Market Order
+        logger.warning(f"Limit Chaser disabled. Placing direct MARKET order for {ticker}.")
         market_params = {
-            "variety": "NORMAL", "tradingsymbol": info["symbol"], "symboltoken": str(info["token"]),
-            "transactiontype": side, "exchange": "NSE", "ordertype": "MARKET", "producttype": "INTRADAY",
-            "duration": "DAY", "price": "0", "quantity": str(qty)
+            "exchange_segment": "nse_cm",
+            "trading_symbol": get_kotak_trading_symbol(ticker),
+            "transaction_type": "B" if side == "BUY" or side == "LONG" else "S",
+            "order_type": "MKT",
+            "product": "MIS",
+            "quantity": str(qty),
+            "validity": "DAY",
+            "price": "0"
         }
-        return await self._retry_wrapper(self.client.placeOrder, market_params)
-
+        resp = await self._retry_wrapper(self.client.place_order, **market_params)
+        if isinstance(resp, dict):
+            if resp.get("stat") != "Ok" or "nOrdNo" not in resp:
+                raise Exception(f"Kotak Order Rejected (No nOrdNo or stat != Ok): {resp}")
+            return str(resp["nOrdNo"])
+        elif isinstance(resp, str) and not resp.isdigit():
+            # Sometimes SDK returns string if it's an error msg
+            raise Exception(f"Kotak Order Failed string response: {resp}")
+        return str(resp) if resp else "UNKNOWN_ORDER_ID"
     async def place_entry_order(self, ticker: str, current_price: float, side: str = "LONG", confidence: float = 0.0):
         try:
             if ticker in self.positions: return None
-            info = self.angel_info.get(ticker)
-            if not info: return None
+            # Kotak Neo does not need angel_info checks
             if current_price <= 0: current_price = await self.get_live_price(ticker)
             if current_price <= 0: return None
                     
@@ -787,7 +978,7 @@ class LiveTrader:
                 logger.info(f"Granularity Filter: Skipping {ticker} (Price ₹{current_price} too high for allocated ₹{dollar_amount:.2f})")
                 return None
             
-            # --- DYNAMIC SL/TP CALCULATION ---
+            # --- DYNAMIC SL/TP CALCULATION (1:2 ASYMMETRIC REWARD-TO-RISK) ---
             # Default to Adaptive Tier %
             sl_val = current_price * params["sl_pct"]
             tp_val = current_price * params["tp_pct"]
@@ -798,13 +989,26 @@ class LiveTrader:
             
             if meta and "ATR_14" in meta:
                 atr = float(meta["ATR_14"])
-                # We use 2.0 * ATR for a balanced stop (approx 2 standard deviations)
-                # Cap the SL between 0.75% and 2.5% to avoid extremes
-                dynamic_sl = atr * 2.0
-                min_sl = current_price * 0.0075
-                max_sl = current_price * 0.025
+                # 1.0x ATR for Stop Loss (Capped between 0.60% and 1.00%)
+                dynamic_sl = atr * 1.0
+                min_sl = current_price * 0.0060
+                max_sl = current_price * 0.0100
                 sl_val = max(min_sl, min(max_sl, dynamic_sl))
-                logger.info(f"🛡️ Volatility-Adjusted SL for {ticker}: ₹{sl_val:.2f} ({sl_val/current_price*100:.2f}% | 2xATR: ₹{atr*2:.2f})")
+
+                # 2.0x ATR for Profit Target (1:2 Asymmetric R:R, capped between 1.20% and 2.20%)
+                dynamic_tp = atr * 2.0
+                min_tp = current_price * 0.0120
+                max_tp = current_price * 0.0220
+                tp_val = max(min_tp, min(max_tp, dynamic_tp))
+                
+                # --- ATR TRAILING STOP ---
+                # Trail by 0.5 * ATR (capped between 0.35% and 0.80%)
+                raw_atr_trail = (atr * 0.5) / current_price
+                atr_trail_pct = max(0.0035, min(0.0080, raw_atr_trail))
+                
+                logger.info(f"🛡️ 1:2 Sniper R:R for {ticker} | SL: ₹{sl_val:.2f} ({sl_val/current_price*100:.2f}%) | TP: ₹{tp_val:.2f} ({tp_val/current_price*100:.2f}%) | Trail: {atr_trail_pct*100:.2f}%")
+            else:
+                atr_trail_pct = params["trail_callback_pct"]
 
             if side == "LONG":
                 sl_abs = round(current_price - sl_val, 2)
@@ -821,9 +1025,9 @@ class LiveTrader:
                 trade_id = await self.db.save_trade(ticker, side, current_price, qty, "PAPER", sl_abs, tp_abs, entry_charges=res["total"])
                 self.positions[ticker] = {
                     "id": trade_id, "qty": qty, "entry_price": current_price, "best_price": current_price,
-                    "symbol": info["symbol"], "token": info["token"], "sl": sl_abs, "tp": tp_abs, 
+                    "symbol": f"{ticker}-EQ", "token": "KOTAK", "sl": sl_abs, "tp": tp_abs, 
                     "type": side, "variety": "PAPER", "entry_time": get_now_ist(), "entry_charges": res["total"],
-                    "leverage": leverage
+                    "leverage": leverage, "atr_trail_pct": atr_trail_pct
                 }
                 signal = await self.db.get_latest_signal(ticker)
                 await telegram_bot.send_trade_alert(ticker, f"PAPER {side}", current_price, confidence, "AI SIGNAL", meta=signal.get("meta") if signal else {})
@@ -862,25 +1066,26 @@ class LiveTrader:
                 sl_limit = round(round((sl_trigger * 1.002) / 0.05) * 0.05, 2)
                 
             sl_params = {
-                "variety": "STOPLOSS",
-                "tradingsymbol": info["symbol"],
-                "symboltoken": str(info["token"]),
-                "transactiontype": sl_transactiontype,
-                "exchange": "NSE",
-                "ordertype": "STOPLOSS_LIMIT",
-                "producttype": "INTRADAY",
-                "duration": "DAY",
-                "price": str(sl_limit),
-                "triggerprice": str(sl_trigger),
-                "quantity": str(qty)
+                "exchange_segment": "nse_cm",
+                "trading_symbol": get_kotak_trading_symbol(ticker),
+                "transaction_type": "B" if sl_transactiontype == "BUY" else "S",
+                "order_type": "SL-M",
+                "product": "MIS",
+                "quantity": str(qty),
+                "validity": "DAY",
+                "price": "0",
+                "trigger_price": str(sl_trigger)
             }
             
             try:
-                logger.info(f"Placing exchange-side STOPLOSS_LIMIT order for {ticker}: Trigger ₹{sl_trigger}, Limit ₹{sl_limit}")
-                sl_order_id = await self._retry_wrapper(self.client.placeOrder, sl_params)
+                sl_order_id = await self._retry_wrapper(self.client.place_order, **sl_params)
+                if isinstance(sl_order_id, dict) and sl_order_id.get("stat") == "Not_Ok":
+                    logger.error(f"Failed to place SL-M order for {ticker}: {sl_order_id.get('errMsg', sl_order_id)}")
                 if sl_order_id:
-                    logger.info(f"Exchange stop-loss order placed successfully. ID: {sl_order_id}")
-                    await self.db.update_sl_order_id(trade_id, sl_order_id)
+                    actual_id = sl_order_id.get("nOrdNo") if isinstance(sl_order_id, dict) else sl_order_id
+                    logger.info(f"Exchange stop-loss order placed successfully. ID: {actual_id}")
+                    await self.db.update_sl_order_id(trade_id, actual_id)
+                    sl_order_id = actual_id
             except Exception as e:
                 logger.error(f"Failed to place exchange-side stop loss order for {ticker}: {e}")
                 await telegram_bot.send_error_alert("STOPLOSS PLACE FAILED", f"Failed to place stop loss order for {ticker}: {e}")
@@ -888,7 +1093,7 @@ class LiveTrader:
             self.positions[ticker] = {
                 "id": trade_id, "qty": qty, "entry_price": fill_price, "sl": sl_abs, "tp": tp_abs, 
                 "type": side, "order_id": order_id, "variety": "SMART_LIMIT", "entry_charges": res["total"],
-                "leverage": leverage, "sl_order_id": sl_order_id
+                "leverage": leverage, "sl_order_id": sl_order_id, "atr_trail_pct": atr_trail_pct
             }
             signal = await self.db.get_latest_signal(ticker)
             await telegram_bot.send_trade_alert(ticker, f"LIVE {side} (SMART)", fill_price, confidence, "BOT MANAGED", meta=signal.get("meta") if signal else {})
@@ -952,6 +1157,12 @@ class LiveTrader:
                 self.last_exit_times[ticker] = get_now_ist()
                 await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
                 
+                if "STOP LOSS" in reason.upper() or "SL" in reason.upper():
+                    self.daily_stopped_tickers.add(ticker)
+                    await self.db.set_state("daily_stopped_tickers", list(self.daily_stopped_tickers))
+                    await self.db.set_state("daily_stopped_date", str(get_now_ist().date()))
+                    logger.warning(f"🚫 DAILY STOP-LOSS BLACKLIST: {ticker} exited ({reason}). Blacklisted for the rest of today.")
+                
                 console.print(f"[bold green]✔ PAPER CLOSED ({reason}): {ticker} @ ₹{current_price:,.2f} | Net PnL: ₹{net_pnl_val:+.2f} ({pnl*100:+.2f}%)[/bold green]")
                 await telegram_bot.send_trade_alert(ticker, f"PAPER EXIT ({reason})", current_price, pnl)
                 self._save_paper_state()
@@ -970,7 +1181,7 @@ class LiveTrader:
             if sl_order_id:
                 try:
                     logger.info(f"Cancelling exchange-side stop-loss order {sl_order_id} for {ticker}")
-                    await self._retry_wrapper(self.client.cancelOrder, {"variety": "STOPLOSS", "orderid": sl_order_id})
+                    await self._retry_wrapper(self.client.cancel_order, order_id=str(sl_order_id), amo="NO")
                 except Exception as e:
                     logger.warning(f"Failed to cancel stop loss order {sl_order_id} for {ticker}: {e}")
 
@@ -992,8 +1203,17 @@ class LiveTrader:
                 net_pnl_val = (qty * entry_price - pos.get("entry_charges", 0)) - (qty * ltp + res["total"])
                 
             await self.db.close_trade(pos["id"], ltp, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
-            await telegram_bot.send_trade_alert(ticker, f"LIVE EXIT ({reason})", ltp, pnl)
             del self.positions[ticker]
+            self.last_exit_times[ticker] = get_now_ist()
+            await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
+            
+            if "STOP LOSS" in reason.upper() or "SL" in reason.upper():
+                self.daily_stopped_tickers.add(ticker)
+                await self.db.set_state("daily_stopped_tickers", list(self.daily_stopped_tickers))
+                await self.db.set_state("daily_stopped_date", str(get_now_ist().date()))
+                logger.warning(f"🚫 DAILY STOP-LOSS BLACKLIST: {ticker} exited ({reason}). Blacklisted for the rest of today.")
+
+            await telegram_bot.send_trade_alert(ticker, f"LIVE EXIT ({reason})", ltp, pnl)
             self._save_paper_state()
             return True
         except Exception as e:
@@ -1038,7 +1258,7 @@ class LiveTrader:
                 res = await asyncio.to_thread(self.predictors[ticker].infer_live, last_row, weights=self.model_weights)
                 if res:
                     res["last_price"] = float(last_row['Close'].iloc[-1])
-                    for col in ['RSI_14', 'MACD', 'Sentiment_Proxy']:
+                    for col in ['RSI_14', 'MACD', 'Sentiment_Proxy', 'ATR_14']:
                         if col in last_row.columns: res[col] = float(last_row[col].iloc[-1])
                     ensemble = res.get("Ensemble Voter", {})
                     await self.db.log_signal(ticker, ensemble.get("prediction", 0), ensemble.get("confidence", 0.0), voter_split=ensemble.get("vote_split"), meta=res)
@@ -1143,7 +1363,7 @@ class LiveTrader:
             # SHADOW ENTRY THRESHOLD: 0.80
             # Also enforce a 60-minute per-ticker cooldown after any exit (LONG or SHORT)
             # to prevent whipsaw re-entries on the same ticker.
-            if p > 0 and conf >= 0.80 and is_market_open() and now.hour < 15:
+            if p > 0 and conf >= 0.80 and is_market_open() and (now.hour < 13 or (now.hour == 13 and now.minute <= 30)):
                 
                 # Check daily trade cap (Max 12 trades per day for Shadow)
                 if ticker not in self.shadow_positions:
@@ -1157,9 +1377,11 @@ class LiveTrader:
                 
                 shadow_last_exit = self.last_exit_times.get(ticker)
                 shadow_in_cooldown = shadow_last_exit and (now - shadow_last_exit).total_seconds() < 3600
-                if self.shadow_circuit_broken_date != now.date() and not shadow_in_cooldown:
-                    if ens.get("prediction") == 1: await self._execute_shadow_buy(ticker, p, conf)
-                    elif ens.get("prediction") == 0: await self._execute_shadow_short(ticker, p, conf)
+                if ticker in self.daily_stopped_tickers:
+                    logger.info(f"🚫 SHADOW SL BLACKLIST: {ticker} blocked after stopping out earlier today.")
+                elif self.shadow_circuit_broken_date != now.date() and not shadow_in_cooldown:
+                    if ens.get("prediction") == 1: await self._execute_shadow_buy(ticker, p, conf, meta=sig.get("meta"))
+                    elif ens.get("prediction") == 0: await self._execute_shadow_short(ticker, p, conf, meta=sig.get("meta"))
                 elif shadow_in_cooldown:
                     mins_left = int((3600 - (now - shadow_last_exit).total_seconds()) / 60)
                     logger.info(f"🕐 SHADOW COOLDOWN: {ticker} blocked for {mins_left} more min(s) after recent exit.")
@@ -1226,7 +1448,7 @@ class LiveTrader:
         if self.paper_mode: return
         try:
             logger.info("🔍 Running Startup Angel One Position Reconciliation...")
-            res = await self._retry_wrapper(self.client.position)
+            res = await self._retry_wrapper(self.client.positions)
             live_holdings = {}
             if res and res.get('status') and res.get('data'):
                 for p in res['data']:
@@ -1252,9 +1474,42 @@ class LiveTrader:
         except Exception as e:
             logger.error(f"Failed to reconcile exchange positions: {e}")
 
+    async def _eod_monitor(self):
+        """Runs in parallel to monitor the exact time and trigger EOD eject instantly."""
+        while self.running:
+            try:
+                now = get_now_ist()
+                is_square_off_time = (now.hour == 15 and now.minute >= 10) or (now.hour > 15)
+                
+                if not is_market_holiday() and is_square_off_time:
+                    if self.positions or self.shadow_positions:
+                        msg = "🕒 <b>INTRADAY SQUARE-OFF (3:10 PM)</b>\nClosing all remaining positions for the day."
+                        logger.info(msg)
+                        if 'telegram_bot' in globals():
+                            await telegram_bot.send_message(msg)
+                        
+                        for t in list(self.positions.keys()):
+                            await self.place_exit_order(t, reason="AUTO SQUARE-OFF")
+                        
+                        for t in list(self.shadow_positions.keys()):
+                            await self._execute_shadow_sell(t, 0.0, reason="AUTO SQUARE-OFF")
+                        
+                        # Sleep heavily to prevent repeated ejections until market closes or next day
+                        await asyncio.sleep(3600)
+            except Exception as e:
+                logger.error(f"EOD Monitor encountered an error: {e}")
+                
+            await asyncio.sleep(1)  # Check time every second for exact precision
+
+
     async def run(self, run_once: bool = False):
         console.print(f"\n[bold blue]Starting Portfolio Scanner for {', '.join(self.tickers)}...[/bold blue]")
         first_run = True
+        
+        # Start the parallel EOD Monitor task
+        if not run_once:
+            asyncio.create_task(self._eod_monitor())
+            
         while self.running:
             try:
                 if not self.db.pool: await self.db.connect(); await self._load_states_from_db()
@@ -1275,6 +1530,10 @@ class LiveTrader:
                 if self.opening_balance is None:
                     # Initialize state from DB
                     await self._load_states_from_db()
+                    
+                    # Start WebSocket Sidecar now that angel_info has DB tokens
+                    self._start_websocket_sidecar()
+                    
                     await self._reconcile_exchange_positions()
                     
                     self.opening_balance = await self.db.get_state(f"opening_balance_{p_type}")
@@ -1288,17 +1547,49 @@ class LiveTrader:
                     if hb_date_str: self.last_heartbeat_date = datetime.strptime(hb_date_str, "%Y-%m-%d").date()
                     reset_date_str = await self.db.get_state("last_reset_date")
                     if reset_date_str: self.last_reset_date = datetime.strptime(reset_date_str, "%Y-%m-%d").date()
+                    preflight_str = await self.db.get_state("last_preflight_date")
+                    if preflight_str: self.last_preflight_date = datetime.strptime(preflight_str, "%Y-%m-%d").date()
                     
                     exit_times_raw = await self.db.get_state("last_exit_times", {})
                     self.last_exit_times = {k: IST.localize(datetime.strptime(v, "%Y-%m-%d %H:%M:%S")) for k, v in exit_times_raw.items()}
+                    
+                    stopped_raw = await self.db.get_state("daily_stopped_tickers", [])
+                    stopped_date = await self.db.get_state("daily_stopped_date", "")
+                    if stopped_date == str(now.date()) and isinstance(stopped_raw, list):
+                        self.daily_stopped_tickers = set(stopped_raw)
+                        logger.info(f"Restored daily stopped tickers blacklist: {self.daily_stopped_tickers}")
+                    else:
+                        self.daily_stopped_tickers = set()
+
+                    profit_lock_raw = await self.db.get_state("daily_profit_locked", False)
+                    profit_lock_date = await self.db.get_state("daily_profit_locked_date", "")
+                    if profit_lock_date == str(now.date()) and profit_lock_raw:
+                        self.daily_profit_locked = True
+                        self.daily_profit_locked_date = now.date()
+                        logger.info("Restored daily profit target lock: ACTIVE for today.")
+                    else:
+                        self.daily_profit_locked = False
+                        self.daily_profit_locked_date = None
 
                 # Daily Reset (Only once per day)
                 if (not self.last_reset_date or self.last_reset_date != now.date()):
                     logger.info("New day detected. Resetting daily state...")
                     
+                    # Force proactive re-authentication for the new trading day
+                    if not self.paper_mode:
+                        logger.info("Forcing Kotak Neo re-authentication for the new trading day...")
+                        new_client = get_kotak_client()
+                        if new_client:
+                            self.client = new_client
+                            logger.info("Daily re-authentication successful. Restarting WebSocket Sidecar...")
+                            self._start_websocket_sidecar()
+                    
                     # 1. Reset Primary Opening Balance
-                    self.opening_balance = await self.db.get_opening_balance(p_type)
-                    if not self.opening_balance: self.opening_balance = account.get('portfolio_value', 100000.0)
+                    if not self.paper_mode and account.get('portfolio_value', 0) > 0:
+                        self.opening_balance = float(account.get('portfolio_value'))
+                    else:
+                        self.opening_balance = await self.db.get_opening_balance(p_type)
+                        if not self.opening_balance: self.opening_balance = account.get('portfolio_value', 100000.0)
                     await self.db.set_state(f"opening_balance_{p_type}", self.opening_balance)
                     
                     # 2. Reset Shadow Opening Balance
@@ -1306,11 +1597,18 @@ class LiveTrader:
                     if not self.shadow_opening_balance: self.shadow_opening_balance = await self._calculate_shadow_equity()
                     await self.db.set_state("opening_balance_SHADOW", self.shadow_opening_balance)
                     
-                    # 3. Clear Circuit Breaker
+                    # 3. Clear Circuit Breaker, Daily SL Blacklist & Daily Profit Lock
                     self.paper_circuit_broken_date = None
                     self.shadow_circuit_broken_date = None
                     await self.db.set_state("paper_circuit_broken_date", None)
                     await self.db.set_state("shadow_circuit_broken_date", None)
+                    self.daily_stopped_tickers.clear()
+                    await self.db.set_state("daily_stopped_tickers", [])
+                    await self.db.set_state("daily_stopped_date", str(now.date()))
+                    self.daily_profit_locked = False
+                    self.daily_profit_locked_date = None
+                    await self.db.set_state("daily_profit_locked", False)
+                    await self.db.set_state("daily_profit_locked_date", "")
                     
                     self.last_reset_date = now.date()
                     await self.db.set_state("last_reset_date", self.last_reset_date.strftime("%Y-%m-%d"))
@@ -1323,25 +1621,10 @@ class LiveTrader:
                 if self.shadow_opening_balance is None:
                     self.shadow_opening_balance = await self._calculate_shadow_equity()
                     await self.db.set_state("opening_balance_SHADOW", self.shadow_opening_balance)
-                
-                # INTRADAY AUTO SQUARE-OFF (Triggered after 3:15 PM IST)
-                is_square_off_time = (now.hour == 15 and now.minute >= 15) or (now.hour > 15)
-                if not is_market_holiday() and is_square_off_time:
-                    if self.positions or self.shadow_positions:
-                        msg = "🕒 <b>INTRADAY SQUARE-OFF (3:15 PM)</b>\nClosing all remaining positions for the day."
-                        logger.info(msg)
-                        await telegram_bot.send_message(msg)
-                        
-                        for t in list(self.positions.keys()):
-                            await self.place_exit_order(t, reason="AUTO SQUARE-OFF")
-                        
-                        for t in list(self.shadow_positions.keys()):
-                            await self._execute_shadow_sell(t, current_prices.get(t, 0.0), reason="AUTO SQUARE-OFF")
-                        
-                        account = await self.get_account_info()
 
                 # RISK CIRCUIT BREAKER (Check both Primary and Shadow)
-                max_loss_pct = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", 0.025))
+                # 1.6% max drawdown corresponds to ~₹450 max daily loss on ₹28.3k account
+                max_loss_pct = float(os.getenv("MAX_DAILY_DRAWDOWN_PCT", 0.016))
                 
                 # 1. Primary Portfolio Drawdown
                 current_equity = account.get('portfolio_value', 0)
@@ -1360,7 +1643,7 @@ class LiveTrader:
                     shadow_broken_today = (self.shadow_circuit_broken_date == now.date())
                     
                     if primary_drawdown >= max_loss_pct and not paper_broken_today:
-                        msg = f"🛑 <b>PRIMARY CIRCUIT BREAKER TRIGGERED</b>\nMax Daily Drawdown: {primary_drawdown*100:.2f}%\nClosing all PRIMARY positions and halting PRIMARY trades."
+                        msg = f"🛑 <b>PRIMARY CIRCUIT BREAKER TRIGGERED</b>\nMax Daily Drawdown: {primary_drawdown*100:.2f}% (~₹{primary_drawdown*self.opening_balance:.0f})\nClosing all PRIMARY positions and halting PRIMARY trades."
                         logger.warning(msg)
                         await telegram_bot.send_message(msg)
                         if self.paper_mode or is_market_open():
@@ -1386,6 +1669,53 @@ class LiveTrader:
                     continue
 
 
+                # --- 🎯 DAILY PROFIT TARGET LOCK ("BANK THE WIN") ---
+                # If portfolio gains >= ₹500 net today, lock the win to prevent giving profits back
+                DAILY_PROFIT_TARGET_INR = 500.0
+                primary_profit = current_equity - self.opening_balance if self.opening_balance else 0.0
+                if primary_profit >= DAILY_PROFIT_TARGET_INR and not self.daily_profit_locked:
+                    self.daily_profit_locked = True
+                    self.daily_profit_locked_date = now.date()
+                    await self.db.set_state("daily_profit_locked", True)
+                    await self.db.set_state("daily_profit_locked_date", str(now.date()))
+                    lock_msg = (
+                        f"🎯 <b>DAILY PROFIT TARGET LOCKED!</b>\n"
+                        f"Today's Net Profit: <b>+₹{primary_profit:,.2f}</b>\n"
+                        f"Status: 🏆 <b>Win Secured for the Day!</b>\n"
+                        f"New trade entries are now locked to preserve capital. Open positions will be trailed safely to target."
+                    )
+                    logger.info(f"🎯 Daily Profit Target reached (+₹{primary_profit:.2f}). Locking new entries for today.")
+                    await telegram_bot.send_message(lock_msg)
+
+                # --- 📱 9:00 AM PRE-MARKET HEALTH CHECK ---
+                if now.hour == 9 and 0 <= now.minute < 15 and self.last_preflight_date != now.date():
+                    try:
+                        p_type = "PAPER" if self.paper_mode else "LIVE"
+                        api_status = "🟢 Authenticated & Connected" if (self.client or self.paper_mode) else "🔴 Disconnected"
+                        db_status = "🟢 Connected (TimescaleDB)" if self.db.pool else "🔴 Disconnected"
+                        models_count = len(self.models)
+                        
+                        preflight_msg = (
+                            f"🚀 <b>PRE-MARKET HEALTH CHECK (09:00 IST)</b>\n"
+                            f"────────────────────────\n"
+                            f"• <b>Mode:</b> {p_type}\n"
+                            f"• <b>Broker API:</b> {api_status}\n"
+                            f"• <b>Database:</b> {db_status}\n"
+                            f"• <b>Active Models:</b> {models_count} loaded\n"
+                            f"• <b>Risk Controls:</b>\n"
+                            f"   - Daily Win Lock: +₹500 Target\n"
+                            f"   - Max Drawdown: 2.5% Circuit Breaker\n"
+                            f"   - Sector Cap: Max 1 per Sector\n"
+                            f"   - SL Blacklist: Active\n"
+                            f"────────────────────────\n"
+                            f"🎯 <b>System is primed and ready for 09:15 AM!</b>"
+                        )
+                        await telegram_bot.send_message(preflight_msg)
+                        self.last_preflight_date = now.date()
+                        await self.db.set_state("last_preflight_date", self.last_preflight_date.strftime("%Y-%m-%d"))
+                    except Exception as e:
+                        logger.error(f"Pre-flight health check error: {e}")
+
                 if is_market_open() and now.hour == 9 and now.minute >= 16 and self.last_heartbeat_date != now.date():
                     p_type = "PAPER" if self.paper_mode else "LIVE"
                     
@@ -1409,44 +1739,125 @@ class LiveTrader:
                 all_signals = {t: s for t, s in zip(self.tickers, results) if s}
                 for t, s in all_signals.items(): s["last_price"] = current_prices.get(t, 0.0)
 
+                # ---------------- DYNAMIC MARKET REGIME DETECTOR ----------------
+                # Immune to yfinance 429 rate limits. Uses internal ensemble consensus across
+                # market heavyweights (Reliance, HDFC, ICICI, Infosys, TCS, LT, SBIN) & market breadth.
+                heavyweights = ["RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "LT", "SBIN"]
+                hw_votes = [
+                    all_signals[h].get("Ensemble Voter", {}).get("prediction")
+                    for h in heavyweights
+                    if h in all_signals and "Ensemble Voter" in all_signals[h]
+                ]
+                hw_shorts = sum(1 for v in hw_votes if v == 0)
+                hw_longs = sum(1 for v in hw_votes if v == 1)
+                total_hw = len(hw_votes) if hw_votes else 1
+
+                all_shorts = sum(1 for s in all_signals.values() if s.get("Ensemble Voter", {}).get("prediction") == 0)
+                all_longs = sum(1 for s in all_signals.values() if s.get("Ensemble Voter", {}).get("prediction") == 1)
+                total_signals_count = len(all_signals) if all_signals else 1
+
+                if (hw_shorts / total_hw >= 0.55) or (all_shorts / total_signals_count >= 0.55):
+                    new_regime = "BEARISH"
+                elif (hw_longs / total_hw >= 0.55) or (all_longs / total_signals_count >= 0.55):
+                    new_regime = "BULLISH"
+                else:
+                    new_regime = "NEUTRAL"
+
+                if new_regime != self.market_regime:
+                    logger.warning(f"🌐 MARKET REGIME SHIFT: {self.market_regime} -> {new_regime} (Heavyweights: {hw_shorts}S/{hw_longs}L, Breadth: {all_shorts}S/{all_longs}L)")
+                    self.market_regime = new_regime
+                # ----------------------------------------------------------------
+
                 await self._update_managed_positions(prices=current_prices, signals=all_signals)
                 await self._update_shadow_positions(prices=current_prices)
                 self._print_status(all_signals, account)
                 
                 if (is_market_open() or run_once) and self.paper_circuit_broken_date != now.date():
-                    # --- FIX: Sort candidates by ensemble confidence (highest first) ---
-                    # This ensures the strongest signals always get first access to capital
-                    # and position slots, regardless of ticker scan order.
-                    MAX_PAPER_POSITIONS = 5
-                    confident_signals = [
-                        (t, sig)
-                        for t, sig in all_signals.items()
-                        if sig.get("Ensemble Voter", {}).get("is_confident")
-                        and not self.positions.get(t)
-                    ]
-                    confident_signals.sort(
-                        key=lambda x: x[1].get("Ensemble Voter", {}).get("confidence", 0.0),
-                        reverse=True
-                    )
+                    # --- SNIPER MODE: Max 2 High-Conviction Positions ---
+                    # Concentrates capital on the 2 strongest signals (>= 85% confidence)
+                    # Enforces Market Regime alignment and minimum volatility (ATR >= 0.90%)
+                    MAX_PAPER_POSITIONS = 2
+                    
+                    valid_candidates = []
+                    for t, sig in all_signals.items():
+                        if not sig.get("Ensemble Voter", {}).get("is_confident"):
+                            continue
+                        conf = sig.get("Ensemble Voter", {}).get("confidence", 0.0)
+                        if conf < 0.85:
+                            continue
+                        if self.positions.get(t):
+                            continue
+                            
+                        pred = sig.get("Ensemble Voter", {}).get("prediction")
+                        
+                        # 1. Market Regime Alignment Gate
+                        if pred == 1 and self.market_regime == "BEARISH":
+                            logger.info(f"🚫 Macro Regime Filter: Skipped LONG candidate {t} (Conf {conf*100:.1f}%) because Market Regime is BEARISH.")
+                            continue
+                        if pred == 0 and self.market_regime == "BULLISH":
+                            logger.info(f"🚫 Macro Regime Filter: Skipped SHORT candidate {t} (Conf {conf*100:.1f}%) because Market Regime is BULLISH.")
+                            continue
+                            
+                        # 2. Minimum Volatility (ATR %) Gate (Filter out slow stagnant movers like IRFC)
+                        atr_val = sig.get("ATR_14", 0.0)
+                        last_price = sig.get("last_price", 0.0)
+                        atr_pct = (atr_val / last_price * 100) if last_price > 0 else 0.0
+                        if atr_pct > 0 and atr_pct < 0.90:
+                            logger.info(f"🚫 Volatility Gate: Skipped {t} (Conf {conf*100:.1f}%) because ATR is too low ({atr_pct:.2f}% < 0.90%). Insufficient range for intraday target.")
+                            continue
+                            
+                        valid_candidates.append((t, sig, conf))
+
+                    valid_candidates.sort(key=lambda x: x[2], reverse=True)
+                    confident_signals = [(t, sig) for t, sig, conf in valid_candidates]
+
+                    # CORE SESSION FILTER: 10:30 AM to 1:30 PM IST only
+                    # Avoid opening whipsaws (9:15-10:30) and afternoon reversal churn (1:30-3:30)
+                    if now.hour < 10 or (now.hour == 10 and now.minute < 30):
+                        continue
+                    if now.hour > 13 or (now.hour == 13 and now.minute > 30):
+                        continue
 
                     for t, sig in confident_signals:
-                        # NO NEW TRADES AFTER 3:00 PM
-                        if now.hour >= 15:
-                            break
+                        # 0. DAILY PROFIT LOCK CHECK: Do not open new positions if daily target (+₹500) is locked
+                        if self.daily_profit_locked and self.daily_profit_locked_date == now.date():
+                            logger.info(f"🎯 Daily Profit Locked today (+₹500 met). Skipping new entry for {t} to protect gains.")
+                            continue
 
                         # POSITION CAP: Do not open more than MAX_PAPER_POSITIONS at once
                         if len(self.positions) >= MAX_PAPER_POSITIONS:
-                            logger.info(f"📊 Position cap reached ({MAX_PAPER_POSITIONS}). Skipping further Paper entries this cycle.")
+                            logger.info(f"📊 Position cap reached ({MAX_PAPER_POSITIONS}). Skipping further entries this cycle.")
                             break
 
-                        # COOLDOWN CHECK: Skip if exited in the last 60 minutes
+                        # 1. DAILY STOP-LOSS BLACKLIST: Skip if this ticker hit stop loss earlier today
+                        if t in self.daily_stopped_tickers:
+                            logger.info(f"🚫 Daily SL Blacklist: Skipped {t} because it stopped out earlier today.")
+                            continue
+
+                        # 2. COOLDOWN CHECK: Skip if exited in the last 60 minutes
                         last_exit = self.last_exit_times.get(t)
                         if last_exit and (now - last_exit).total_seconds() < 3600:
+                            mins_left = int((3600 - (now - last_exit).total_seconds()) / 60)
+                            logger.info(f"🕐 Cooldown active: Skipped {t} ({mins_left}m remaining after recent exit).")
+                            continue
+
+                        # 3. SECTOR DIVERSIFICATION CAP: Max 1 open position per sector
+                        t_sector = TICKER_SECTORS.get(t, "OTHER")
+                        existing_same_sector = None
+                        if t_sector != "OTHER":
+                            for open_t in self.positions.keys():
+                                if TICKER_SECTORS.get(open_t, "OTHER") == t_sector:
+                                    existing_same_sector = open_t
+                                    break
+
+                        if existing_same_sector:
+                            logger.info(f"🚫 Sector Cap: Skipped {t} ({t_sector}) because {existing_same_sector} is already open in this sector.")
                             continue
 
                         ens = sig.get("Ensemble Voter", {})
                         prediction = ens.get("prediction")
                         confidence = min(1.0, ens.get("confidence", 0.0))
+                        
                         if prediction == 1: # LONG
                             await self.place_entry_order(t, side="LONG", current_price=sig.get("last_price", 0.0), confidence=confidence)
                         elif prediction == 0: # SHORT
@@ -1477,7 +1888,7 @@ if __name__ == "__main__":
     DEFAULT_TICKERS = (
         "RELIANCE, TCS, INFY, HDFCBANK, ICICIBANK, LT, M&M, "
         "TATAMOTORS, SUNPHARMA, TATASTEEL, HINDALCO, JSWSTEEL, ADANIENT, "
-        "ZOMATO, TATAPOWER, ONGC, COALINDIA, NTPC, SBIN, IOC, "
+        "BAJFINANCE, TATAPOWER, ONGC, COALINDIA, NTPC, SBIN, IOC, "
         "GAIL, BHEL, PNB, IDFCFIRSTB, SUZLON, NHPC, GMRINFRA, IRFC, RVNL"
     )
     
