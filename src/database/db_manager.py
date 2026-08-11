@@ -84,6 +84,9 @@ class DBManager:
                     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='trades' AND column_name='best_price') THEN
                         ALTER TABLE trades ADD COLUMN best_price DOUBLE PRECISION;
                     END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='trades' AND column_name='sl_order_id') THEN
+                        ALTER TABLE trades ADD COLUMN sl_order_id VARCHAR(255);
+                    END IF;
                 END $$;
             """)
 
@@ -120,24 +123,34 @@ class DBManager:
                 get_now_ist().replace(tzinfo=None), ticker_id, prediction, confidence, voter_split, json.dumps(meta) if meta else None
             )
 
-    async def save_trade(self, symbol: str, trade_type: str, price: float, qty: int, portfolio_type: str = "PAPER", sl: float = None, tp: float = None, entry_charges: float = 0.0, best_price: float = None):
+    async def save_trade(self, symbol: str, trade_type: str, price: float, qty: int, portfolio_type: str = "PAPER", sl: float = None, tp: float = None, entry_charges: float = 0.0, best_price: float = None, sl_order_id: str = None):
         """Logs a new trade entry."""
         ticker_id = await self.get_ticker_id(symbol)
         if best_price is None: best_price = price
         async with self.pool.acquire() as conn:
             return await conn.fetchval(
                 """
-                INSERT INTO trades (ticker_id, type, status, entry_price, qty, portfolio_type, stop_loss, take_profit, entry_charges, best_price)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                INSERT INTO trades (ticker_id, type, status, entry_price, qty, portfolio_type, stop_loss, take_profit, entry_charges, best_price, sl_order_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 RETURNING id
                 """,
-                ticker_id, trade_type, 'OPEN', price, qty, portfolio_type, sl, tp, entry_charges, best_price
+                ticker_id, trade_type, 'OPEN', price, qty, portfolio_type, sl, tp, entry_charges, best_price, sl_order_id
             )
 
     async def update_best_price(self, trade_id: int, best_price: float):
         """Updates the peak price reached for a trade (for trailing stop persistence)."""
         async with self.pool.acquire() as conn:
             await conn.execute("UPDATE trades SET best_price = $1 WHERE id = $2", best_price, trade_id)
+
+    async def update_sl_order_id(self, trade_id: int, sl_order_id: str):
+        """Updates the stop-loss order ID for an open trade."""
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE trades SET sl_order_id = $1 WHERE id = $2", sl_order_id, trade_id)
+
+    async def update_trade_sl(self, trade_id: int, stop_loss: float):
+        """Updates the stop-loss price for an open trade."""
+        async with self.pool.acquire() as conn:
+            await conn.execute("UPDATE trades SET stop_loss = $1 WHERE id = $2", stop_loss, trade_id)
 
     async def close_trade(self, trade_id: int, exit_price: float, pnl_perc: float, exit_charges: float = 0.0, net_pnl_val: float = 0.0):
         """Updates a trade record when it is closed."""
@@ -184,6 +197,60 @@ class DBManager:
                 portfolio_type
             )
             return float(val) if val is not None else None
+
+    async def get_true_balance(self, portfolio_type: str = "PAPER") -> float:
+        """
+        Computes the TRUE portfolio balance from first principles:
+            True Balance = Starting Capital + SUM(net_pnl_val of all closed trades)
+
+        This is immune to margin-accounting inflation because it never touches
+        the in-memory virtual_cash margin math. The DB closed-trade records are
+        the single source of truth.
+        """
+        async with self.pool.acquire() as conn:
+            # 1. Get the recorded starting capital (set once on first run)
+            starting_capital_raw = await conn.fetchval(
+                "SELECT value FROM system_state WHERE key = $1",
+                f"paper_starting_capital_{portfolio_type}"
+            )
+            starting_capital = float(starting_capital_raw) if starting_capital_raw is not None else None
+
+            # 2. Sum all realized PnL for this portfolio type
+            total_realized = await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(net_pnl_val), 0.0)
+                FROM trades
+                WHERE portfolio_type = $1 AND status = 'CLOSED'
+                """,
+                portfolio_type
+            )
+
+        if starting_capital is None:
+            return None  # Not yet initialized
+
+        return float(starting_capital) + float(total_realized)
+
+    async def set_starting_capital(self, amount: float, portfolio_type: str = "PAPER"):
+        """
+        Stores the starting capital ONCE (on first ever run). Ignored if already set.
+        This becomes the immutable baseline for all future balance calculations.
+        """
+        async with self.pool.acquire() as conn:
+            existing = await conn.fetchval(
+                "SELECT value FROM system_state WHERE key = $1",
+                f"paper_starting_capital_{portfolio_type}"
+            )
+            if existing is None:
+                import json
+                await conn.execute(
+                    """
+                    INSERT INTO system_state (key, value)
+                    VALUES ($1, $2)
+                    ON CONFLICT (key) DO NOTHING
+                    """,
+                    f"paper_starting_capital_{portfolio_type}", json.dumps(amount)
+                )
+                logger.info(f"[{portfolio_type}] Starting capital locked in at ₹{amount:,.2f}")
 
     async def get_opening_balance(self, portfolio_type: str = "PAPER") -> float:
         """Retrieves the opening net worth for THE CURRENT DAY for return calculations."""
