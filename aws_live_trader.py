@@ -1802,8 +1802,8 @@ class LiveTrader:
                         atr_val = sig.get("ATR_14", 0.0)
                         last_price = sig.get("last_price", 0.0)
                         atr_pct = (atr_val / last_price * 100) if last_price > 0 else 0.0
-                        if atr_pct > 0 and atr_pct < 0.90:
-                            logger.info(f"🚫 Volatility Gate: Skipped {t} (Conf {conf*100:.1f}%) because ATR is too low ({atr_pct:.2f}% < 0.90%). Insufficient range for intraday target.")
+                        if atr_pct > 0 and atr_pct < 0.15:
+                            logger.info(f"🚫 Volatility Gate: Skipped {t} (Conf {conf*100:.1f}%) because ATR is too low ({atr_pct:.2f}% < 0.15%). Insufficient range for intraday target.")
                             continue
                             
                         valid_candidates.append((t, sig, conf))

@@ -130,8 +130,7 @@ def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h", for
 _MARKET_CONTEXT_CACHE = {}
 
 def _add_market_context(df_new: pd.DataFrame, period: str, interval: str) -> pd.DataFrame:
-    """Helper to add VIX and Index context to a DataFrame, with caching."""
-    logger.info("Adding market context data...")
+    """Helper to add VIX and Index context to a DataFrame, with resilient caching."""
     is_indian = True 
     vix_ticker = "^INDIAVIX" if is_indian else "^VIX"
     index_ticker = "^NSEI" if is_indian else "SPY"
@@ -139,15 +138,25 @@ def _add_market_context(df_new: pd.DataFrame, period: str, interval: str) -> pd.
     cache_key = f"{period}_{interval}"
     now = datetime.now()
     
+    vix = pd.DataFrame()
+    spy = pd.DataFrame()
+    
     try:
-        # Use cache if less than 5 minutes old
-        if cache_key in _MARKET_CONTEXT_CACHE and (now - _MARKET_CONTEXT_CACHE[cache_key]['time']).total_seconds() < 300:
+        # Use cache if less than 15 minutes old to avoid rate limits
+        if cache_key in _MARKET_CONTEXT_CACHE and (now - _MARKET_CONTEXT_CACHE[cache_key]['time']).total_seconds() < 900:
             vix = _MARKET_CONTEXT_CACHE[cache_key]['vix']
             spy = _MARKET_CONTEXT_CACHE[cache_key]['spy']
         else:
-            vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
-            spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
-            _MARKET_CONTEXT_CACHE[cache_key] = {'vix': vix, 'spy': spy, 'time': now}
+            try:
+                vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
+                spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
+                if not vix.empty and not spy.empty:
+                    _MARKET_CONTEXT_CACHE[cache_key] = {'vix': vix, 'spy': spy, 'time': now}
+            except Exception as yf_err:
+                logger.warning(f"Yahoo Finance rate limit or network error for market context ({yf_err}). Falling back to cached data.")
+                if cache_key in _MARKET_CONTEXT_CACHE:
+                    vix = _MARKET_CONTEXT_CACHE[cache_key]['vix']
+                    spy = _MARKET_CONTEXT_CACHE[cache_key]['spy']
         
         # Force consistent datetime precision to seconds
         df_new.index = pd.to_datetime(df_new.index, utc=True).astype('datetime64[s, UTC]')
@@ -160,7 +169,8 @@ def _add_market_context(df_new: pd.DataFrame, period: str, interval: str) -> pd.
             
             df_new = pd.merge_asof(df_new.sort_index(), vix_close.sort_index(), left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('4h'))
         else:
-            df_new['VIX_Close'] = 0.0
+            if 'VIX_Close' not in df_new.columns:
+                df_new['VIX_Close'] = 0.0
             
         if not spy.empty:
             if spy.index.tz is None: spy.index = spy.index.tz_localize('UTC')
@@ -171,14 +181,19 @@ def _add_market_context(df_new: pd.DataFrame, period: str, interval: str) -> pd.
             
             df_new = pd.merge_asof(df_new.sort_index(), spy_data.sort_index(), left_index=True, right_index=True, direction='backward', tolerance=pd.Timedelta('4h'))
         else:
-            df_new['SPY_Close'] = 0.0
-            df_new['SPY_Return'] = 0.0
+            if 'SPY_Close' not in df_new.columns:
+                df_new['SPY_Close'] = 0.0
+            if 'SPY_Return' not in df_new.columns:
+                df_new['SPY_Return'] = 0.0
             
-        df_new['VIX_Close'] = df_new['VIX_Close'].ffill().bfill()
-        df_new['SPY_Close'] = df_new['SPY_Close'].ffill().bfill()
+        df_new['VIX_Close'] = df_new['VIX_Close'].ffill().bfill().fillna(0.0)
+        df_new['SPY_Close'] = df_new['SPY_Close'].ffill().bfill().fillna(0.0)
         df_new['SPY_Return'] = df_new['SPY_Return'].fillna(0.0)
     except Exception as e:
         logger.error(f"Error merging context data: {e}")
+        if 'VIX_Close' not in df_new.columns: df_new['VIX_Close'] = 0.0
+        if 'SPY_Close' not in df_new.columns: df_new['SPY_Close'] = 0.0
+        if 'SPY_Return' not in df_new.columns: df_new['SPY_Return'] = 0.0
         
     return df_new.reset_index()
 
