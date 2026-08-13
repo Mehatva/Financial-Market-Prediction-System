@@ -91,7 +91,7 @@ def seconds_until_next_open() -> int:
 
 _kotak_instance = None
 
-def get_kotak_client():
+def get_kotak_client(force_new=False):
     """
     Initialises and authenticates the Kotak Neo NeoAPI client (Singleton).
 
@@ -105,6 +105,9 @@ def get_kotak_client():
     point callers clear _kotak_instance and call this again.
     """
     global _kotak_instance
+
+    if force_new:
+        _kotak_instance = None
 
     # Re-use existing session if present
     if _kotak_instance is not None:

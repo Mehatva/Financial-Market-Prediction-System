@@ -189,7 +189,7 @@ class Backtester:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run the Event-Driven Backtester")
-    parser.add_argument("--ticker", type=str, default="AAPL", help="Stock ticker to backtest")
+    parser.add_argument("--ticker", type=str, default="RELIANCE", help="Stock ticker to backtest")
     args = parser.parse_args()
     
     engine = Backtester(args.ticker)

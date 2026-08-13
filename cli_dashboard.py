@@ -18,7 +18,7 @@ logging.getLogger().setLevel(logging.ERROR)
 
 console = Console()
 
-def run_cli_dashboard(ticker="AAPL", interval="1h", period="730d"):
+def run_cli_dashboard(ticker="RELIANCE", interval="1h", period="730d"):
     console.clear()
     console.print(Panel(f"[bold orange3]QUANT[/bold orange3][bold white]CORE[/bold white] | [dim]Live Market Predictor[/dim]", border_style="orange3"))
     
@@ -124,7 +124,7 @@ def run_cli_dashboard(ticker="AAPL", interval="1h", period="730d"):
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ticker", type=str, default="AAPL", help="Stock ticker symbol")
+    parser.add_argument("--ticker", type=str, default="RELIANCE", help="Stock ticker symbol")
     parser.add_argument("--interval", type=str, default="1h", help="K-line interval")
     parser.add_argument("--period", type=str, default="730d", help="Historical period")
     args = parser.parse_args()
