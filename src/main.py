@@ -18,7 +18,7 @@ INTERVAL_DEFAULTS = {
 
 def main():
     parser = argparse.ArgumentParser(description="Financial Market Prediction System")
-    parser.add_argument("--ticker",    type=str,   default="AAPL",  help="Stock ticker symbol (e.g., AAPL)")
+    parser.add_argument("--ticker",    type=str,   default="RELIANCE",  help="Stock ticker symbol (e.g., RELIANCE)")
     parser.add_argument("--interval",  type=str,   default="1h",
                         choices=["1d", "1h", "5m", "15m"],
                         help="Bar interval: '1d' (daily, 5y), '1h' (hourly, 730d), '5m' (5-min, 60d)")

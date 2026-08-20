@@ -96,6 +96,8 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
         
     data['VWAP'] = data['Cum_Vol_Price'] / (data['Cum_Vol'] + 1e-9)
     data['VWAP_Distance'] = (data['Close'] - data['VWAP']) / (data['VWAP'] + 1e-9)
+    # Z-Score of VWAP Distance to measure rubber-band extensions
+    data['VWAP_Z_Score'] = (data['VWAP_Distance'] - data['VWAP_Distance'].rolling(20 * W).mean()) / (data['VWAP_Distance'].rolling(20 * W).std() + 1e-9)
     
     # b. Pseudo-OBV Momentum (On-Balance Volume Proxy)
     obv = np.where(data['Close'] > data['Close'].shift(1), data['Volume'], 
@@ -143,9 +145,21 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
         data['VIX_Close'] = 15.0
         data['VIX_Spike'] = 1.0
 
-    # 4. Filtered Momentum
+    # 4. Filtered Momentum & Advanced Oscillators
     data['ROC_10'] = data['Close'].pct_change(periods=10 * W)
     data['RSI_14'] = compute_rsi(data['Close'], window=14 * W)
+    
+    # Stochastic RSI
+    rsi_min = data['RSI_14'].rolling(window=14 * W).min()
+    rsi_max = data['RSI_14'].rolling(window=14 * W).max()
+    data['Stoch_RSI'] = (data['RSI_14'] - rsi_min) / (rsi_max - rsi_min + 1e-9)
+    
+    # MACD & MACD Histogram
+    ema_12 = data['Close'].ewm(span=12 * W, adjust=False).mean()
+    ema_26 = data['Close'].ewm(span=26 * W, adjust=False).mean()
+    data['MACD'] = ema_12 - ema_26
+    data['MACD_Signal'] = data['MACD'].ewm(span=9 * W, adjust=False).mean()
+    data['MACD_Hist'] = data['MACD'] - data['MACD_Signal']
 
     # 5. Lag Features
     data['Lag_Return_1'] = data['Daily_Return'].shift(1)

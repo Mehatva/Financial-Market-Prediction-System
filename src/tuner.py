@@ -22,6 +22,11 @@ def objective(trial, ticker):
         # Logistic Regression 
         "lr_C": trial.suggest_float("lr_C", 0.01, 10.0, log=True),
         
+        # XGBoost Architecture
+        "xgb_n_estimators": trial.suggest_int("xgb_n_estimators", 50, 200, step=50),
+        "xgb_max_depth": trial.suggest_int("xgb_max_depth", 3, 10),
+        "xgb_learning_rate": trial.suggest_float("xgb_learning_rate", 0.01, 0.2, log=True),
+        
         # Random Forest Architecture
         "rf_n_estimators": trial.suggest_int("rf_n_estimators", 50, 300, step=50),
         "rf_max_depth": trial.suggest_int("rf_max_depth", 5, 25),
@@ -62,7 +67,7 @@ def objective(trial, ticker):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Hyperparameter Optuna Engine")
-    parser.add_argument("--ticker", type=str, default="AAPL", help="Stock ticker to optimize for")
+    parser.add_argument("--ticker", type=str, default="RELIANCE", help="Stock ticker to optimize for")
     parser.add_argument("--trials", type=int, default=50, help="Number of simulated backtests to launch")
     args = parser.parse_args()
 

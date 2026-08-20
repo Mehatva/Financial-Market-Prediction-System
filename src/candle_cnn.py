@@ -232,6 +232,16 @@ class CandleCNNClassifier:
             preds = (out > 0.5).int().cpu().numpy().flatten()
         return preds
 
+    def predict_proba(self, X_images: np.ndarray) -> np.ndarray:
+        if self.model is None:
+            raise RuntimeError("Model not fitted. Call fit() first.")
+        X_t = torch.tensor(X_images, dtype=torch.float32).to(self.device)
+        self.model.eval()
+        with torch.no_grad():
+            out = self.model(X_t)
+            probs = out.cpu().numpy().flatten()
+        return np.vstack((1 - probs, probs)).T
+
     def save(self, path: str):
         if self.model is None:
             raise RuntimeError("Model not fitted. Cannot save.")

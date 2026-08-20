@@ -42,4 +42,4 @@ def run_training_worker(ticker="AAPL", interval="1h", period="730d"):
     logger.info(f"Models saved successfully to {save_dir}")
 
 if __name__ == "__main__":
-    run_training_worker()
+    run_training_worker("RELIANCE.NS", "15m", "59d")

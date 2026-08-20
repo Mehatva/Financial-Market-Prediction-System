@@ -1,9 +1,9 @@
 import pandas as pd
 import numpy as np
 import logging
-import torch
-import torch.nn as nn
-import torch.optim as optim
+# import torch
+# import torch.nn as nn
+# import torch.optim as optim
 import joblib
 import os
 from sklearn.model_selection import TimeSeriesSplit
@@ -11,98 +11,50 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from sklearn.metrics import accuracy_score
 from sklearn.preprocessing import StandardScaler
-from torch.utils.data import DataLoader, TensorDataset
-from src.candle_cnn import CandleCNNClassifier, build_image_dataset
+from sklearn.preprocessing import StandardScaler
+# from torch.utils.data import DataLoader, TensorDataset
+# from src.candle_cnn import CandleCNNClassifier, build_image_dataset
+from xgboost import XGBClassifier
 
 logger = logging.getLogger(__name__)
 
-class LSTMModel(nn.Module):
-    def __init__(self, input_size, hidden_size=64, num_layers=2):
-        super(LSTMModel, self).__init__()
-        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.2)
-        self.fc = nn.Linear(hidden_size, 1)
+# class LSTMModel(nn.Module):
+#     def __init__(self, input_size, hidden_size=64, num_layers=2):
+#         super(LSTMModel, self).__init__()
+#         self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=0.2)
+#         self.fc = nn.Linear(hidden_size, 1)
 
-    def forward(self, x):
-        # x shape: (batch_size, sequence_length, features)
-        out, _ = self.lstm(x)
-        out = out[:, -1, :] # Get the last sequence output
-        out = self.fc(out)
-        return out
+#     def forward(self, x):
+#         # x shape: (batch_size, sequence_length, features)
+#         out, _ = self.lstm(x)
+#         out = out[:, -1, :] # Get the last sequence output
+#         out = self.fc(out)
+#         return out
 
 class PyTorchLSTMClassifier:
     def __init__(self, input_size=None, sequence_length=10, epochs=20, lr=0.001):
-        self.input_size = input_size
-        self.sequence_length = sequence_length
-        self.epochs = epochs
-        self.lr = lr
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.model = None
+        pass
 
     def _init_model(self, x_shape):
-        if self.model is None:
-            input_dim = x_shape[2] # (batch, seq, feature)
-            self.model = LSTMModel(input_dim)
-            self.model.to(self.device)
+        pass
 
     def _create_sequences(self, X, y):
-        Xs, ys = [], []
-        for i in range(len(X) - self.sequence_length):
-            Xs.append(X[i:(i + self.sequence_length)])
-            ys.append(y[i + self.sequence_length - 1]) # predict target at end of sequence
-        return np.array(Xs), np.array(ys)
+        pass
 
     def fit(self, X, y):
-        # Standardize inside sequences
-        X_seq, y_seq = self._create_sequences(X, y)
-        if len(X_seq) == 0: return self
-        
-        X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(self.device)
-        y_tensor = torch.tensor(y_seq, dtype=torch.float32).unsqueeze(1).to(self.device)
-        
-        self._init_model(X_tensor.shape)
-        
-        dataset = TensorDataset(X_tensor, y_tensor)
-        loader = DataLoader(dataset, batch_size=32, shuffle=False)
-        
-        criterion = nn.BCEWithLogitsLoss()
-        optimizer = optim.Adam(self.model.parameters(), lr=self.lr)
-        
-        self.model.train()
-        for epoch in range(self.epochs):
-            for batch_x, batch_y in loader:
-                optimizer.zero_grad()
-                outputs = self.model(batch_x)
-                loss = criterion(outputs, batch_y)
-                loss.backward()
-                optimizer.step()
         return self
 
     def predict(self, X):
-        # We need fake targets to use the sequence builder
-        fake_y = np.zeros(len(X))
-        X_seq, _ = self._create_sequences(X, fake_y)
-        if len(X_seq) == 0: return np.array([])
-        
-        X_tensor = torch.tensor(X_seq, dtype=torch.float32).to(self.device)
-        self.model.eval()
-        with torch.no_grad():
-            outputs = self.model(X_tensor)
-            predictions = (torch.sigmoid(outputs) > 0.5).int().cpu().numpy().flatten()
-        return predictions
+        return np.array([])
+
+    def predict_proba(self, X):
+        return np.array([])
 
     def save(self, path: str):
-        torch.save(self.model.state_dict(), path)
+        pass
 
     def load(self, path: str):
-        # We need to load state dict but we must instantiate model first.
-        # It's tricky because input_size is unknown until fit(), but for loading we can infer from state_dict.
-        state_dict = torch.load(path, map_location=self.device, weights_only=True)
-        # Infer input size from lstm.weight_ih_l0
-        in_dim = state_dict['lstm.weight_ih_l0'].shape[1]
-        self.model = LSTMModel(in_dim)
-        self.model.to(self.device)
-        self.model.load_state_dict(state_dict)
-        self.model.eval()
+        pass
 
 class MarketPredictor:
     def __init__(self, params: dict = None):
@@ -144,6 +96,13 @@ class MarketPredictor:
         ]
 
         self.models = {
+            "XGBoost": XGBClassifier(
+                n_estimators=params.get("xgb_n_estimators", 150),
+                max_depth=params.get("xgb_max_depth", 5),
+                learning_rate=params.get("xgb_learning_rate", 0.05),
+                random_state=42,
+                eval_metric="logloss"
+            ),
             "Logistic Regression": LogisticRegression(
                 C=params.get("lr_C", 1.0),
                 max_iter=1000, random_state=42
@@ -159,14 +118,12 @@ class MarketPredictor:
                 max_depth=params.get("gbm_max_depth", None),
                 random_state=42
             ),
-            "LSTM Neural Net": PyTorchLSTMClassifier(input_size=None, sequence_length=10),
             "Candle Pattern GBM": HistGradientBoostingClassifier(
                 max_iter=params.get("cgbm_max_iter", 200),
                 learning_rate=params.get("cgbm_learning_rate", 0.1),
                 max_depth=params.get("cgbm_max_depth", None),
                 random_state=42
             ),
-            "Candle CNN": CandleCNNClassifier(epochs=15, lr=0.001),
         }
         
         # Supercharges Optuna ML tuning by skipping Deep Learning network training
@@ -176,7 +133,7 @@ class MarketPredictor:
             
         # Sklearn models that support predict_proba — used by Ensemble Voter
         self.proba_model_names = [
-            "Logistic Regression", "Random Forest",
+            "XGBoost", "Logistic Regression", "Random Forest",
             "Gradient Boosting", "Candle Pattern GBM"
         ]
         # Confidence threshold: only count predictions where P(class) >= this
@@ -463,15 +420,15 @@ class MarketPredictor:
         
         # Determine dynamic confidence threshold based on Market Regime
         regime = X.iloc[-1]['Market_Regime'] if 'Market_Regime' in X.columns else 1
-        dynamic_threshold = 0.65 if regime != 0 else 0.75
+        dynamic_threshold = 0.82 if regime != 0 else 0.88
         
         live_results = {}
         ensemble_votes = []
         ensemble_probas = []
         
         for name, model in self.models.items():
-            if name in ["Candle CNN", "Ensemble Voter", "LSTM Neural Net"]:
-                continue # Skip deep learning for instant API response (< 1s latency)
+            if name in ["Ensemble Voter"]:
+                continue
                 
             X_tr = X_train_pat if name == "Candle Pattern GBM" else X_train
             X_te = X_live_pat if name == "Candle Pattern GBM" else X_live
@@ -578,6 +535,14 @@ class MarketPredictor:
         X = data.drop(columns=['Next_Day_Return', 'Target', 'Date', 'Datetime'], errors='ignore')
         X = X.select_dtypes(include=[np.number]).astype(np.float32)
         
+        # FIX: Align columns exactly with what the scaler (and models) expect
+        if hasattr(self.scaler, 'feature_names_in_'):
+            # Fill missing columns with 0 if any (unlikely, but safe)
+            for col in self.scaler.feature_names_in_:
+                if col not in X.columns:
+                    X[col] = 0.0
+            X = X[self.scaler.feature_names_in_]
+        
         # Scale features
         X_scaled = self.scaler.transform(X)
         
@@ -594,7 +559,7 @@ class MarketPredictor:
         
         # Determine dynamic confidence threshold based on Market Regime
         regime = X.iloc[-1]['Market_Regime'] if 'Market_Regime' in X.columns else 1
-        dynamic_threshold = 0.65 if regime != 0 else 0.75
+        dynamic_threshold = 0.82 if regime != 0 else 0.88
         
         live_results = {}
         ensemble_votes = []
@@ -612,23 +577,29 @@ class MarketPredictor:
                         X_img, _, _ = build_image_dataset(data.tail(30))
                         if len(X_img) == 1:
                             pred = model.predict(X_img)[0]
-                            conf = 0.5 # CNN doesn't have predict_proba here
+                            proba = model.predict_proba(X_img)[0]
+                            conf = np.max(proba)
                         else:
                             pred, conf = 0, 0.5
+                            proba = [0.5, 0.5]
                     else:
                         pred, conf = 0, 0.5
+                        proba = [0.5, 0.5]
                 elif name == "LSTM Neural Net":
                     if len(X_scaled) >= 10:
                         lstm_preds = model.predict(X_scaled[-10:])
                         pred = lstm_preds[-1] if len(lstm_preds) > 0 else 0
+                        lstm_probas = model.predict_proba(X_scaled[-10:])
+                        proba = lstm_probas[-1] if len(lstm_probas) > 0 else [0.5, 0.5]
+                        conf = np.max(proba)
                     else:
-                        pred = 0
-                    conf = 0.5
+                        pred, conf = 0, 0.5
+                        proba = [0.5, 0.5]
                 else:
-                    # [FIX] Wrap numpy array in DataFrame to maintain feature names and suppress warnings
-                    X_te_raw = X_live_pat if name == "Candle Pattern GBM" else X_live
-                    feature_names = pattern_cols if name == "Candle Pattern GBM" else X.columns
-                    X_te = pd.DataFrame(X_te_raw, columns=feature_names)
+                    if name == "Candle Pattern GBM":
+                        X_te = pd.DataFrame(X_live_pat, columns=pattern_cols)
+                    else:
+                        X_te = X_live
                     
                     pred = model.predict(X_te)[0]
                     # Get confidence
