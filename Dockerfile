@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     libpq-dev \
     gcc \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
 # Set the working directory in the container
@@ -21,11 +22,12 @@ WORKDIR /app
 # Copy the requirements file into the container at /app
 COPY requirements.txt .
 
-# Install CPU-only torch first to save space (Avoids 4GB+ CUDA binaries)
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+# (PyTorch removed to save 2.5GB of disk space on AWS, using XGBoost instead)
 
 # Install the rest of the packages
 RUN pip install --no-cache-dir -r requirements.txt
+RUN playwright install chromium
+RUN playwright install-deps chromium
 
 # Copy the rest of the application code
 COPY . .

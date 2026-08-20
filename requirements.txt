@@ -2,7 +2,6 @@ pandas
 scikit-learn
 yfinance
 numpy
-torch
 optuna
 vaderSentiment
 beautifulsoup4
@@ -22,3 +21,6 @@ logzero
 websocket-client
 httpx
 git+https://github.com/rongardF/tvdatafeed.git
+xgboost==2.0.3
+NorenRestApiPy
+playwright

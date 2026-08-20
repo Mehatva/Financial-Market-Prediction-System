@@ -12,6 +12,8 @@ logger = logging.getLogger(__name__)
 # Load .env variables
 load_dotenv()
 
+from src.flattrade_auth import get_flattrade_client
+
 IST = pytz.timezone("Asia/Kolkata")
 
 def get_now_ist():

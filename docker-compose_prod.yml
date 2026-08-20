@@ -24,6 +24,7 @@ services:
 
   bot:
     build: .
+    image: financial-market-prediction-system-bot:latest
     container_name: trading_bot_exec_prod
     restart: always
     depends_on:
@@ -50,6 +51,13 @@ services:
       - ANGEL_TOTP_SECRET=${ANGEL_TOTP_SECRET}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
+      # Pass through Flattrade Credentials
+      - BROKER=${BROKER}
+      - FLATTRADE_USER_ID=${FLATTRADE_USER_ID}
+      - FLATTRADE_PASSWORD=${FLATTRADE_PASSWORD}
+      - FLATTRADE_PAN=${FLATTRADE_PAN}
+      - FLATTRADE_API_KEY=${FLATTRADE_API_KEY}
+      - FLATTRADE_API_SECRET=${FLATTRADE_API_SECRET}
     volumes:
       - .:/app
     command: ["python", "aws_live_trader.py", "--live"]
