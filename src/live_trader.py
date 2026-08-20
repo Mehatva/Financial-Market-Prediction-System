@@ -70,6 +70,28 @@ MAX_DAILY_DRAWDOWN_PCT = 0.05
 
 ET_TZ = pytz.timezone("Asia/Kolkata")
 
+# Sector mapping to prevent over-concentration in a single sector
+TICKER_SECTORS = {
+    # IT
+    "TCS": "IT", "INFY": "IT",
+    # Banking & Financial Services
+    "HDFCBANK": "BANKING", "ICICIBANK": "BANKING", "SBIN": "BANKING", "PNB": "BANKING", "IDFCFIRSTB": "BANKING", "IRFC": "BANKING",
+    # Metals & Mining
+    "TATASTEEL": "METALS", "HINDALCO": "METALS", "JSWSTEEL": "METALS",
+    # Power & Utilities
+    "TATAPOWER": "POWER", "NTPC": "POWER", "NHPC": "POWER", "SUZLON": "POWER",
+    # Oil & Gas & Resources
+    "RELIANCE": "ENERGY_OIL", "ONGC": "ENERGY_OIL", "COALINDIA": "ENERGY_OIL", "IOC": "ENERGY_OIL", "GAIL": "ENERGY_OIL",
+    # Auto
+    "M&M": "AUTO", "TATAMOTORS": "AUTO",
+    # Pharma
+    "SUNPHARMA": "PHARMA",
+    # Infrastructure & Capital Goods
+    "LT": "INFRA", "BHEL": "INFRA", "GMRINFRA": "INFRA", "RVNL": "INFRA", "ADANIENT": "INFRA",
+    # Consumer & Internet
+    "ZOMATO": "CONSUMER"
+}
+
 class LiveTrader:
     BLACKLIST_TICKERS = {"LT", "NTPC", "IRFC", "TCS", "BHEL", "IOC", "ICICIBANK"}
 
@@ -101,6 +123,7 @@ class LiveTrader:
         self.last_reset_date = None
         self.last_hourly_summary_time = None
         self.last_exit_times = {} # {ticker: datetime}
+        self.daily_stopped_tickers = set() # Tickers that hit stop-loss today (banned for rest of day)
         self.check_interval = DEFAULT_CHECK_INTERVAL_SECONDS
         self.macro_bias = "NEUTRAL"
         self.shared_market_data = {}
@@ -141,6 +164,9 @@ class LiveTrader:
         self.shadow_opening_balance = None
         self.paper_circuit_broken_date = None
         self.shadow_circuit_broken_date = None
+        self.daily_profit_locked = False
+        self.daily_profit_locked_date = None
+        self.last_preflight_date = None
         
         self._cached_account_info = None
         self._last_account_info_time = 0
@@ -751,6 +777,12 @@ class LiveTrader:
                     await self.db.close_trade(pos["id"], exit_price, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
                     await telegram_bot.send_trade_alert(ticker, "LIVE SL TRIGGERED", exit_price, pnl)
                     del self.positions[ticker]
+                    self.last_exit_times[ticker] = get_now_ist()
+                    await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
+                    self.daily_stopped_tickers.add(ticker)
+                    await self.db.set_state("daily_stopped_tickers", list(self.daily_stopped_tickers))
+                    await self.db.set_state("daily_stopped_date", str(get_now_ist().date()))
+                    logger.warning(f"🚫 DAILY STOP-LOSS BLACKLIST: {ticker} stopped out via exchange SL. Blacklisted for the rest of today.")
                     await self._save_paper_state()
                     continue
                 elif o_status in ["cancelled", "rejected"]:
@@ -1318,6 +1350,12 @@ class LiveTrader:
                 self.last_exit_times[ticker] = get_now_ist()
                 await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
                 
+                if "STOP LOSS" in reason.upper() or "SL" in reason.upper():
+                    self.daily_stopped_tickers.add(ticker)
+                    await self.db.set_state("daily_stopped_tickers", list(self.daily_stopped_tickers))
+                    await self.db.set_state("daily_stopped_date", str(get_now_ist().date()))
+                    logger.warning(f"🚫 DAILY STOP-LOSS BLACKLIST: {ticker} exited ({reason}). Blacklisted for the rest of today.")
+                
                 console.print(f"[bold green]✔ PAPER CLOSED ({reason}): {ticker} @ ₹{current_price:,.2f} | Net PnL: ₹{net_pnl_val:+.2f} ({pnl*100:+.2f}%)[/bold green]")
                 await telegram_bot.send_trade_alert(ticker, f"PAPER EXIT ({reason})", current_price, pnl)
                 await self._save_paper_state()
@@ -1358,8 +1396,17 @@ class LiveTrader:
                 net_pnl_val = (qty * entry_price - pos.get("entry_charges", 0)) - (qty * ltp + res["total"])
                 
             await self.db.close_trade(pos["id"], ltp, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
-            await telegram_bot.send_trade_alert(ticker, f"LIVE EXIT ({reason})", ltp, pnl)
             del self.positions[ticker]
+            self.last_exit_times[ticker] = get_now_ist()
+            await self.db.set_state("last_exit_times", {k: v.strftime("%Y-%m-%d %H:%M:%S") for k, v in self.last_exit_times.items()})
+            
+            if "STOP LOSS" in reason.upper() or "SL" in reason.upper():
+                self.daily_stopped_tickers.add(ticker)
+                await self.db.set_state("daily_stopped_tickers", list(self.daily_stopped_tickers))
+                await self.db.set_state("daily_stopped_date", str(get_now_ist().date()))
+                logger.warning(f"🚫 DAILY STOP-LOSS BLACKLIST: {ticker} exited ({reason}). Blacklisted for the rest of today.")
+
+            await telegram_bot.send_trade_alert(ticker, f"LIVE EXIT ({reason})", ltp, pnl)
             await self._save_paper_state()
             return True
         except Exception as e:
@@ -1615,7 +1662,9 @@ class LiveTrader:
                     console.print(f"[bold red]🚫 VETO SHORT: News sentiment highly positive ({news_score:.2f}) for {ticker}![/bold red]")
                     return sig
                     
-                if self.shadow_circuit_broken_date != now.date():
+                if ticker in self.daily_stopped_tickers:
+                    logger.info(f"🚫 SHADOW SL BLACKLIST: {ticker} blocked after stopping out earlier today.")
+                elif self.shadow_circuit_broken_date != now.date():
                     beta = float(sig.get("meta", {}).get("Sector_Beta", 1.0))
                     if ens.get("prediction") == 1: await self._execute_shadow_buy(ticker, p, conf, beta)
                     elif ens.get("prediction") == 0: await self._execute_shadow_short(ticker, p, conf, beta)
@@ -1709,9 +1758,29 @@ class LiveTrader:
                     if hb_date_str: self.last_heartbeat_date = datetime.strptime(hb_date_str, "%Y-%m-%d").date()
                     reset_date_str = await self.db.get_state("last_reset_date")
                     if reset_date_str: self.last_reset_date = datetime.strptime(reset_date_str, "%Y-%m-%d").date()
+                    preflight_str = await self.db.get_state("last_preflight_date")
+                    if preflight_str: self.last_preflight_date = datetime.strptime(preflight_str, "%Y-%m-%d").date()
                     
                     exit_times_raw = await self.db.get_state("last_exit_times", {})
                     self.last_exit_times = {k: IST.localize(datetime.strptime(v, "%Y-%m-%d %H:%M:%S")) for k, v in exit_times_raw.items()}
+                    
+                    stopped_raw = await self.db.get_state("daily_stopped_tickers", [])
+                    stopped_date = await self.db.get_state("daily_stopped_date", "")
+                    if stopped_date == str(now.date()) and isinstance(stopped_raw, list):
+                        self.daily_stopped_tickers = set(stopped_raw)
+                        logger.info(f"Restored daily stopped tickers blacklist: {self.daily_stopped_tickers}")
+                    else:
+                        self.daily_stopped_tickers = set()
+
+                    profit_lock_raw = await self.db.get_state("daily_profit_locked", False)
+                    profit_lock_date = await self.db.get_state("daily_profit_locked_date", "")
+                    if profit_lock_date == str(now.date()) and profit_lock_raw:
+                        self.daily_profit_locked = True
+                        self.daily_profit_locked_date = now.date()
+                        logger.info("Restored daily profit target lock: ACTIVE for today.")
+                    else:
+                        self.daily_profit_locked = False
+                        self.daily_profit_locked_date = None
 
                 # Daily Reset (Only once per day)
                 if (not self.last_reset_date or self.last_reset_date != now.date()):
@@ -1732,11 +1801,18 @@ class LiveTrader:
                     if not self.shadow_opening_balance: self.shadow_opening_balance = await self._calculate_shadow_equity()
                     await self.db.set_state("opening_balance_SHADOW", self.shadow_opening_balance)
                     
-                    # 3. Clear Circuit Breaker
+                    # 3. Clear Circuit Breaker, Daily SL Blacklist & Daily Profit Lock
                     self.paper_circuit_broken_date = None
                     self.shadow_circuit_broken_date = None
                     await self.db.set_state("paper_circuit_broken_date", None)
                     await self.db.set_state("shadow_circuit_broken_date", None)
+                    self.daily_stopped_tickers.clear()
+                    await self.db.set_state("daily_stopped_tickers", [])
+                    await self.db.set_state("daily_stopped_date", str(now.date()))
+                    self.daily_profit_locked = False
+                    self.daily_profit_locked_date = None
+                    await self.db.set_state("daily_profit_locked", False)
+                    await self.db.set_state("daily_profit_locked_date", "")
                     
                     self.last_reset_date = now.date()
                     await self.db.set_state("last_reset_date", self.last_reset_date.strftime("%Y-%m-%d"))
@@ -1814,6 +1890,52 @@ class LiveTrader:
                     continue
 
 
+                # --- 🎯 DAILY PROFIT TARGET LOCK ("BANK THE WIN") ---
+                DAILY_PROFIT_TARGET_INR = 500.0
+                primary_profit = current_equity - self.opening_balance if self.opening_balance else 0.0
+                if primary_profit >= DAILY_PROFIT_TARGET_INR and not self.daily_profit_locked:
+                    self.daily_profit_locked = True
+                    self.daily_profit_locked_date = now.date()
+                    await self.db.set_state("daily_profit_locked", True)
+                    await self.db.set_state("daily_profit_locked_date", str(now.date()))
+                    lock_msg = (
+                        f"🎯 <b>DAILY PROFIT TARGET LOCKED!</b>\n"
+                        f"Today's Net Profit: <b>+₹{primary_profit:,.2f}</b>\n"
+                        f"Status: 🏆 <b>Win Secured for the Day!</b>\n"
+                        f"New trade entries are now locked to preserve capital. Open positions will be trailed safely to target."
+                    )
+                    logger.info(f"🎯 Daily Profit Target reached (+₹{primary_profit:.2f}). Locking new entries for today.")
+                    await telegram_bot.send_message(lock_msg)
+
+                # --- 📱 9:00 AM PRE-MARKET HEALTH CHECK ---
+                if now.hour == 9 and 0 <= now.minute < 15 and self.last_preflight_date != now.date():
+                    try:
+                        p_type = "PAPER" if self.paper_mode else "LIVE"
+                        api_status = "🟢 Authenticated & Connected" if (self.client or self.paper_mode) else "🔴 Disconnected"
+                        db_status = "🟢 Connected (TimescaleDB)" if self.db.pool else "🔴 Disconnected"
+                        models_count = len(self.models)
+                        
+                        preflight_msg = (
+                            f"🚀 <b>PRE-MARKET HEALTH CHECK (09:00 IST)</b>\n"
+                            f"────────────────────────\n"
+                            f"• <b>Mode:</b> {p_type}\n"
+                            f"• <b>Broker API:</b> {api_status}\n"
+                            f"• <b>Database:</b> {db_status}\n"
+                            f"• <b>Active Models:</b> {models_count} loaded\n"
+                            f"• <b>Risk Controls:</b>\n"
+                            f"   - Daily Win Lock: +₹500 Target\n"
+                            f"   - Max Drawdown: 2.5% Circuit Breaker\n"
+                            f"   - Sector Cap: Max 1 per Sector\n"
+                            f"   - SL Blacklist: Active\n"
+                            f"────────────────────────\n"
+                            f"🎯 <b>System is primed and ready for 09:15 AM!</b>"
+                        )
+                        await telegram_bot.send_message(preflight_msg)
+                        self.last_preflight_date = now.date()
+                        await self.db.set_state("last_preflight_date", self.last_preflight_date.strftime("%Y-%m-%d"))
+                    except Exception as e:
+                        logger.error(f"Pre-flight health check error: {e}")
+
                 if is_market_open() and now.hour == 9 and now.minute >= 16 and self.last_heartbeat_date != now.date():
                     p_type = "PAPER" if self.paper_mode else "LIVE"
                     
@@ -1844,20 +1966,45 @@ class LiveTrader:
                 
                 if (is_market_open() or run_once) and self.paper_circuit_broken_date != now.date():
                     for t, sig in all_signals.items():
-                        # CORE SESSION FILTER (10:30 AM to 1:45 PM)
+                        # 0. DAILY PROFIT LOCK CHECK: Stop opening new trades if daily target (+₹500) is locked
+                        if self.daily_profit_locked and self.daily_profit_locked_date == now.date():
+                            logger.info(f"🎯 Daily Profit Locked today (+₹500 met). Skipping new entry for {t} to protect gains.")
+                            continue
+
+                        # CORE SESSION FILTER (10:30 AM to 1:30 PM)
                         # Block new trades outside this window to avoid opening/closing volatility.
                         if now.hour < 10 or (now.hour == 10 and now.minute < 30):
                             continue
-                        if now.hour > 13 or (now.hour == 13 and now.minute > 45):
+                        if now.hour > 13 or (now.hour == 13 and now.minute > 30):
                             continue
 
                         # MAX OPEN TRADES CAP
                         if len(self.positions) >= 3 and not self.positions.get(t):
                             continue
 
-                        # COOLDOWN CHECK: Skip if exited in the last 60 minutes
+                        # 1. DAILY STOP-LOSS BLACKLIST: Skip if this ticker hit stop loss earlier today
+                        if t in self.daily_stopped_tickers:
+                            logger.info(f"🚫 Daily SL Blacklist: Skipped {t} because it stopped out earlier today.")
+                            continue
+
+                        # 2. COOLDOWN CHECK: Skip if exited in the last 60 minutes
                         last_exit = self.last_exit_times.get(t)
                         if last_exit and (now - last_exit).total_seconds() < 3600:
+                            mins_left = int((3600 - (now - last_exit).total_seconds()) / 60)
+                            logger.info(f"🕐 Cooldown active: Skipped {t} ({mins_left}m remaining after recent exit).")
+                            continue
+
+                        # 3. SECTOR DIVERSIFICATION CAP: Max 1 open position per sector
+                        t_sector = TICKER_SECTORS.get(t, "OTHER")
+                        existing_same_sector = None
+                        if t_sector != "OTHER":
+                            for open_t in self.positions.keys():
+                                if TICKER_SECTORS.get(open_t, "OTHER") == t_sector:
+                                    existing_same_sector = open_t
+                                    break
+
+                        if existing_same_sector:
+                            logger.info(f"🚫 Sector Cap: Skipped {t} ({t_sector}) because {existing_same_sector} is already open in this sector.")
                             continue
 
                         ens = sig.get("Ensemble Voter", {})

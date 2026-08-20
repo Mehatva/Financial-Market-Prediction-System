@@ -1,18 +1,21 @@
 import math
 
-def calculate_indian_equity_charges(qty, price, side="BUY", is_intraday=True):
+def calculate_indian_equity_charges(qty, price, side="BUY", is_intraday=True, broker="KOTAK"):
     """
-    Calculates the precise charges for Indian Equity trades on Angel One (iTrade Prime).
+    Calculates the precise charges for Indian Equity trades.
     Returns a dictionary with the breakdown and total.
     """
     turnover = qty * price
     
-    # 1. Brokerage: Kotak Neo Trade Free Youth Plan (Intraday)
-    # ₹0 per executed order for youth plan
-    if is_intraday:
+    # 1. Brokerage: 
+    if broker.upper() == "FLATTRADE":
         brokerage = 0.0
-    else:
-        brokerage = 0.0 # Delivery is free
+    else: # Default to KOTAK
+        if is_intraday:
+            # Kotak Neo API Trades charge ₹49 per scrip on the SELL side.
+            brokerage = 49.0 if side.upper() == "SELL" else 0.0
+        else:
+            brokerage = 0.0 # Delivery is free
         
     # 2. STT (Securities Transaction Tax)
     # Intraday: 0.025% on SELL side only
@@ -60,13 +63,13 @@ def calculate_indian_equity_charges(qty, price, side="BUY", is_intraday=True):
         "total": total_charges
     }
 
-def get_net_proceeds(qty, price, side="BUY", is_intraday=True):
+def get_net_proceeds(qty, price, side="BUY", is_intraday=True, broker="KOTAK"):
     """
     Returns the final cash impact of a trade.
     For BUY: Total cost (Turnover + Charges) - used to subtract from cash.
     For SELL: Net proceeds (Turnover - Charges) - used to add to cash.
     """
-    charges = calculate_indian_equity_charges(qty, price, side, is_intraday)
+    charges = calculate_indian_equity_charges(qty, price, side, is_intraday, broker)
     if side.upper() == "BUY":
         return charges["turnover"] + charges["total"]
     else:

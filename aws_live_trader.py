@@ -41,9 +41,16 @@ from src.database.db_manager import DBManager
 from src.notifications import telegram_bot
 from src.utils import (
     get_kotak_client,
-    get_token_info, get_now_ist,
-    is_market_open, seconds_until_next_open, IST, is_market_holiday
+    get_now_ist,
+    get_market_start_time,
+    is_market_open,
+    seconds_until_next_open,
+    get_flattrade_client,
+    get_token_info,
+    IST, is_market_holiday
 )
+
+BROKER = os.getenv("BROKER", "KOTAK").upper()
 from src.analysis.charges import calculate_indian_equity_charges, get_net_proceeds
 
 load_dotenv()
@@ -145,18 +152,26 @@ class LiveTrader:
             console.print("[bold red]CRITICAL: Could not resolve tokens for ANY of the provided tickers.[/bold red]")
             sys.exit(1)
             
+        # Load broker config
+        self.broker = BROKER
+        self.paper_mode = paper_mode  # Must be set before any method that references it
+        
         try:
-            self.client = get_kotak_client()
+            if not paper_mode:
+                self.client = self._get_broker_client()
+                if not self.client:
+                    raise Exception("Broker client setup returned None")
         except Exception as e:
-            console.print("[bold red]CRITICAL: Failed to connect to Angel One SmartAPI. Check .env credentials.[/bold red]")
+            logger.error(f"Failed to connect to Broker API: {e}")
+            console.print("[bold red]CRITICAL: Failed to connect to Broker API. Check .env credentials.[/bold red]")
             sys.exit(1)
             
         self.predictors = {t: MarketPredictor(params={"ticker": t, "skip_dl": True}) for t in self.tickers}
         self.models_dir = "models/live_trader"
         self.models_loaded_status = {t: False for t in self.tickers}
         
-        self.paper_mode = paper_mode
-        self.virtual_cash = 100000.0 if paper_mode else 0.0
+        # Set to 7000 for the new testing phase
+        self.virtual_cash = 7000.0 if paper_mode else 0.0
         self.shadow_cash = 10000.0
         self.positions = {}
         self.shadow_positions = {}
@@ -233,6 +248,12 @@ class LiveTrader:
                 "trail_activation_pct": 0.0075,  # Lock breakeven at +0.75% gain
                 "trail_callback_pct": 0.0035
             }
+
+    def _get_broker_client(self, force_new=False):
+        if self.broker == "FLATTRADE":
+            return get_flattrade_client(force_new=force_new)
+        else:
+            return get_kotak_client(force_new=force_new)
 
     def _setup_signal_handlers(self):
         try:
@@ -314,7 +335,7 @@ class LiveTrader:
             try:
                 with open(self.state_file, "r") as f:
                     state = json.load(f)
-                    self.virtual_cash = float(state.get("virtual_cash", 100000.0))
+                    self.virtual_cash = float(state.get("virtual_cash", 7000.0))
                     self.positions = state.get("positions", {})
                 console.print("[green]✔ Resumed previous Paper Portfolio State![/green]")
             except Exception as e:
@@ -412,11 +433,11 @@ class LiveTrader:
             margin_blocked = entry_val / pos_leverage
             
             if pos.get('type', 'LONG') == 'LONG':
-                net_val = get_net_proceeds(qty, price, side="SELL", is_intraday=True)
+                net_val = get_net_proceeds(qty, price, side="SELL", is_intraday=True, broker=self.broker)
                 # Liquidation value = Cash back after covering debt (Value - Borrowed)
                 equity += (net_val - (entry_val - margin_blocked))
             else:
-                net_cost_to_cover = get_net_proceeds(qty, price, side="BUY", is_intraday=True)
+                net_cost_to_cover = get_net_proceeds(qty, price, side="BUY", is_intraday=True, broker=self.broker)
                 # Liquidation value = Margin back + (Entry_Value - Cost_to_Cover)
                 equity += (margin_blocked + (entry_val - net_cost_to_cover))
         return equity
@@ -440,7 +461,7 @@ class LiveTrader:
         qty = int(dollar_amount // price)
         if qty < 1: return
         
-        res = calculate_indian_equity_charges(qty, price, "BUY", True)
+        res = calculate_indian_equity_charges(qty, price, "BUY", True, broker=self.broker)
         margin_required = (qty * price) / leverage
         self.shadow_cash -= (margin_required + res["total"])
         trade_id = await self.db.save_trade(ticker, "LONG", price, qty, "SHADOW", entry_charges=res["total"])
@@ -479,7 +500,7 @@ class LiveTrader:
         qty = int(dollar_amount // price)
         if qty < 1: return
         
-        res = calculate_indian_equity_charges(qty, price, "SELL", True)
+        res = calculate_indian_equity_charges(qty, price, "SELL", True, broker=self.broker)
         margin_required = (qty * price) / leverage
         self.shadow_cash -= (margin_required + res["total"])
         trade_id = await self.db.save_trade(ticker, "SHORT", price, qty, "SHADOW", entry_charges=res["total"])
@@ -516,7 +537,7 @@ class LiveTrader:
             
         if pos_type == "LONG":
             pnl = (price - entry_price) / entry_price if entry_price > 0 else 0.0
-            res = calculate_indian_equity_charges(qty, price, "SELL", True)
+            res = calculate_indian_equity_charges(qty, price, "SELL", True, broker=self.broker)
             
             # 1. Calculate Debt (the other portion of entry value that wasn't margin)
             pos_leverage = pos.get("leverage", 3)
@@ -533,7 +554,7 @@ class LiveTrader:
             margin_blocked = (qty * entry_price) / pos_leverage
             self.shadow_cash += margin_blocked
             # 2. Add Net PnL (Short: (Entry_Value - Exit_Value) - Exit_Charges)
-            res = calculate_indian_equity_charges(qty, price, "BUY", True)
+            res = calculate_indian_equity_charges(qty, price, "BUY", True, broker=self.broker)
             pnl = (entry_price - price) / entry_price if entry_price > 0 else 0.0
             net_pnl = (qty * (entry_price - price)) - res["total"]
             self.shadow_cash += net_pnl
@@ -601,12 +622,20 @@ class LiveTrader:
         exchange_orders = {}
         if not self.paper_mode:
             try:
-                res = await asyncio.to_thread(self.client.order_report)
-                if res and isinstance(res, dict) and "data" in res:
-                    for o in res["data"]:
-                        oid = o.get("orderid")
-                        if oid:
-                            exchange_orders[oid] = o
+                if self.broker == "FLATTRADE":
+                    res = await asyncio.to_thread(self.client.get_order_book)
+                    if res and isinstance(res, list):
+                        for o in res:
+                            oid = o.get("norenordno")
+                            if oid:
+                                exchange_orders[oid] = o
+                else:
+                    res = await asyncio.to_thread(self.client.order_report)
+                    if res and isinstance(res, dict) and "data" in res:
+                        for o in res["data"]:
+                            oid = o.get("orderid")
+                            if oid:
+                                exchange_orders[oid] = o
             except Exception as e:
                 logger.error(f"Failed to fetch order book: {e}")
 
@@ -632,11 +661,11 @@ class LiveTrader:
                     
                     if pos_type == "LONG":
                         pnl = (exit_price - entry_price) / entry_price
-                        res = calculate_indian_equity_charges(qty, exit_price, "SELL", True)
+                        res = calculate_indian_equity_charges(qty, exit_price, "SELL", True, broker=self.broker)
                         net_pnl_val = (qty * exit_price - res["total"]) - (qty * entry_price + pos.get("entry_charges", 0))
                     else:
                         pnl = (entry_price - exit_price) / entry_price
-                        res = calculate_indian_equity_charges(qty, exit_price, "BUY", True)
+                        res = calculate_indian_equity_charges(qty, exit_price, "BUY", True, broker=self.broker)
                         net_pnl_val = (qty * entry_price - pos.get("entry_charges", 0)) - (qty * exit_price + res["total"])
 
                     await self.db.close_trade(pos["id"], exit_price, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
@@ -713,8 +742,8 @@ class LiveTrader:
                 # Once we are in profit by Trail Activation %, we lock in True Breakeven on Exchange
                 if best_pnl_pct >= params["trail_activation_pct"]:
                     if not pos.get("breakeven_locked"):
-                        entry_charges = calculate_indian_equity_charges(1, entry_price, "BUY", True)["total"]
-                        exit_charges = calculate_indian_equity_charges(1, entry_price, "SELL", True)["total"]
+                        entry_charges = calculate_indian_equity_charges(1, entry_price, "BUY", True, broker=self.broker)["total"]
+                        exit_charges = calculate_indian_equity_charges(1, entry_price, "SELL", True, broker=self.broker)["total"]
                         total_charges = entry_charges + exit_charges
                         
                         if pos_type == "LONG":
@@ -778,7 +807,7 @@ class LiveTrader:
                 err_msg = str(e).upper()
                 if any(x in err_msg for x in ["TOKEN", "SESSION", "EXPIRED", "INVALID", "AG8001"]):
                     logger.warning("Session might have expired. Triggering silent re-auth...")
-                    get_kotak_client(force_new=True)
+                    self.client = self._get_broker_client(force_new=True)
                 
                 if i == retries - 1: raise
                 wait = delay * (2 ** i)
@@ -788,8 +817,9 @@ class LiveTrader:
     async def check_system_health(self) -> bool:
         try:
             if not self.db.pool: await self.db.connect()
-            self.client = get_kotak_client()
-            if not self.client:
+            if not self.paper_mode and self.client is None:
+                self.client = self._get_broker_client()
+            if not self.paper_mode and not self.client:
                 await telegram_bot.send_error_alert("CRITICAL: API REPAIR FAILED", "Bot could not re-authenticate automatically.", suggested_action="Check .env credentials")
                 return False
             return True
@@ -813,10 +843,10 @@ class LiveTrader:
                 margin_blocked = entry_val / pos_leverage
                 
                 if pos['type'] == "LONG":
-                    net_val = get_net_proceeds(qty, ltp, side="SELL", is_intraday=True)
+                    net_val = get_net_proceeds(qty, ltp, side="SELL", is_intraday=True, broker=self.broker)
                     equity += (net_val - (entry_val - margin_blocked))
                 else:
-                    net_cost_to_cover = get_net_proceeds(qty, ltp, side="BUY", is_intraday=True)
+                    net_cost_to_cover = get_net_proceeds(qty, ltp, side="BUY", is_intraday=True, broker=self.broker)
                     equity += (margin_blocked + (entry_val - net_cost_to_cover))
                     
             return {
@@ -826,32 +856,50 @@ class LiveTrader:
             }
         try:
             if not self.client:
-                logger.warning("Kotak client is missing. Re-authenticating...")
-                self.client = get_kotak_client(force_new=True)
+                logger.warning(f"{self.broker} client is missing. Re-authenticating...")
+                self.client = self._get_broker_client(force_new=True)
                 if self.client:
                     self._start_websocket_sidecar()
                     
-            rms = self.client.limits() if self.client else {}
-            # Kotak NeoAPI limits() returns a flat dict
+            if self.broker == "FLATTRADE":
+                rms = self.client.get_limits() if self.client else {}
+            else:
+                rms = self.client.limits() if self.client else {}
+            
             data = rms if isinstance(rms, dict) else {}
             
-            if 'Net' not in data:
-                logger.warning(f"Kotak limits API returned invalid data (token likely expired): {data}")
-                logger.info("Attempting to re-authenticate with Kotak...")
+            # Check for invalid token data differently based on broker
+            is_valid = True
+            if self.broker == "FLATTRADE" and data.get("stat") == "Not_Ok":
+                is_valid = False
+            elif self.broker != "FLATTRADE" and 'Net' not in data:
+                is_valid = False
+
+            if not is_valid:
+                logger.warning(f"{self.broker} limits API returned invalid data (token likely expired): {data}")
+                logger.info(f"Attempting to re-authenticate with {self.broker}...")
                 
-                new_client = get_kotak_client(force_new=True)
+                new_client = self._get_broker_client(force_new=True)
                 if new_client:
                     self.client = new_client
                     logger.info("Re-authentication successful. Restarting WebSocket Sidecar...")
                     self._start_websocket_sidecar()
                     
-                    rms = self.client.limits()
+                    if self.broker == "FLATTRADE":
+                        rms = self.client.get_limits()
+                    else:
+                        rms = self.client.limits()
                     data = rms if isinstance(rms, dict) else {}
                 else:
                     logger.error("Re-authentication failed. Operating with zero cash.")
             
-            cash     = float(data.get('Net', 0) or 0)
-            utilized = float(data.get('MarginUsed', 0) or 0)
+            if self.broker == "FLATTRADE":
+                cash = float(data.get('cash', 0) or 0)
+                utilized = float(data.get('marginused', 0) or 0)
+            else:
+                cash = float(data.get('Net', 0) or 0)
+                utilized = float(data.get('MarginUsed', 0) or 0)
+            
             equity   = cash + utilized
             leverage = self.get_adaptive_params(equity)["leverage"]
             return {"cash": cash, "portfolio_value": equity, "buying_power": cash * leverage}
@@ -870,12 +918,18 @@ class LiveTrader:
             info = self.angel_info.get(ticker)
             if not info: return 0.0
             await asyncio.sleep(0.35) # Rate limit
-            # Kotak NeoAPI live price fetch
-            payload = [{"instrument_token": str(info["token"]), "exchange_segment": "nse_cm"}]
-            res = await asyncio.to_thread(self.client.quotes, instrument_tokens=payload)
-            if res and isinstance(res, list) and len(res) > 0:
-                price = float(res[0].get('ltp', 0.0))
-                if price > 0: return price
+            if self.broker == "FLATTRADE":
+                res = await asyncio.to_thread(self.client.get_quotes, "NSE", str(info["token"]))
+                if res and isinstance(res, dict) and "lp" in res:
+                    price = float(res.get('lp', 0.0))
+                    if price > 0: return price
+            else:
+                # Kotak NeoAPI live price fetch
+                payload = [{"instrument_token": str(info["token"]), "exchange_segment": "nse_cm"}]
+                res = await asyncio.to_thread(self.client.quotes, instrument_tokens=payload)
+                if res and isinstance(res, list) and len(res) > 0:
+                    price = float(res[0].get('ltp', 0.0))
+                    if price > 0: return price
                 
             # TRADINGVIEW FALLBACK
             logger.warning(f"Kotak LTP missing or 0.0 for {ticker}. Attempting TradingView fallback...")
@@ -933,29 +987,53 @@ class LiveTrader:
         Attempts to fill an order using a Limit Chaser strategy.
         Places a LIMIT order at LTP and moves it if not filled.
         """
-        # Legacy Angel check removed. Kotak Neo uses trading_symbol directly.
-        
-        # Kotak Neo Direct Market Order
         logger.warning(f"Limit Chaser disabled. Placing direct MARKET order for {ticker}.")
-        market_params = {
-            "exchange_segment": "nse_cm",
-            "trading_symbol": get_kotak_trading_symbol(ticker),
-            "transaction_type": "B" if side == "BUY" or side == "LONG" else "S",
-            "order_type": "MKT",
-            "product": "MIS",
-            "quantity": str(qty),
-            "validity": "DAY",
-            "price": "0"
-        }
-        resp = await self._retry_wrapper(self.client.place_order, **market_params)
-        if isinstance(resp, dict):
-            if resp.get("stat") != "Ok" or "nOrdNo" not in resp:
-                raise Exception(f"Kotak Order Rejected (No nOrdNo or stat != Ok): {resp}")
-            return str(resp["nOrdNo"])
-        elif isinstance(resp, str) and not resp.isdigit():
-            # Sometimes SDK returns string if it's an error msg
-            raise Exception(f"Kotak Order Failed string response: {resp}")
-        return str(resp) if resp else "UNKNOWN_ORDER_ID"
+        
+        if self.broker == "FLATTRADE":
+            current_price = await self.get_live_price(ticker)
+            if current_price <= 0:
+                info = self.angel_info.get(ticker)
+                current_price = float((info or {}).get('last_price', 0.0))
+            
+            # Marketable Limit Order (LMT required by Flattrade for API orders)
+            limit_price = round(current_price * 1.002, 2) if (side in ["BUY", "LONG"]) else round(current_price * 0.998, 2)
+            
+            market_params = {
+                "buy_or_sell": "B" if side in ["BUY", "LONG"] else "S",
+                "product_type": "I", # Intraday (MIS)
+                "exchange": "NSE",
+                "tradingsymbol": f"{ticker}-EQ",
+                "quantity": str(qty),
+                "discloseqty": 0,
+                "price_type": "LMT",
+                "price": limit_price,
+                "retention": "DAY",
+                "remarks": "ML_TRADER"
+            }
+            resp = await self._retry_wrapper(self.client.place_order, **market_params)
+            if isinstance(resp, dict) and resp.get("stat") == "Ok" and "norenordno" in resp:
+                return str(resp["norenordno"])
+            raise Exception(f"Flattrade Order Rejected: {resp}")
+        else:
+            market_params = {
+                "exchange_segment": "nse_cm",
+                "trading_symbol": get_kotak_trading_symbol(ticker),
+                "transaction_type": "B" if side == "BUY" or side == "LONG" else "S",
+                "order_type": "MKT",
+                "product": "MIS",
+                "quantity": str(qty),
+                "validity": "DAY",
+                "price": "0"
+            }
+            resp = await self._retry_wrapper(self.client.place_order, **market_params)
+            if isinstance(resp, dict):
+                if resp.get("stat") != "Ok" or "nOrdNo" not in resp:
+                    raise Exception(f"Kotak Order Rejected (No nOrdNo or stat != Ok): {resp}")
+                return str(resp["nOrdNo"])
+            elif isinstance(resp, str) and not resp.isdigit():
+                # Sometimes SDK returns string if it's an error msg
+                raise Exception(f"Kotak Order Failed string response: {resp}")
+            return str(resp) if resp else "UNKNOWN_ORDER_ID"
     async def place_entry_order(self, ticker: str, current_price: float, side: str = "LONG", confidence: float = 0.0):
         try:
             if ticker in self.positions: return None
@@ -997,8 +1075,8 @@ class LiveTrader:
 
                 # 2.0x ATR for Profit Target (1:2 Asymmetric R:R, capped between 1.20% and 2.20%)
                 dynamic_tp = atr * 2.0
-                min_tp = current_price * 0.0120
-                max_tp = current_price * 0.0220
+                min_tp = current_price * 0.0170
+                max_tp = current_price * 0.0280
                 tp_val = max(min_tp, min(max_tp, dynamic_tp))
                 
                 # --- ATR TRAILING STOP ---
@@ -1021,7 +1099,7 @@ class LiveTrader:
 
             if self.paper_mode:
                 side_to_charge = "BUY" if side == "LONG" else "SELL"
-                res = calculate_indian_equity_charges(qty, current_price, side_to_charge, True)
+                res = calculate_indian_equity_charges(qty, current_price, side_to_charge, True, broker=self.broker)
                 trade_id = await self.db.save_trade(ticker, side, current_price, qty, "PAPER", sl_abs, tp_abs, entry_charges=res["total"])
                 self.positions[ticker] = {
                     "id": trade_id, "qty": qty, "entry_price": current_price, "best_price": current_price,
@@ -1053,7 +1131,7 @@ class LiveTrader:
                 tp_abs = round(fill_price - tp_val, 2)
 
             side_to_charge = "BUY" if side == "LONG" else "SELL"
-            res = calculate_indian_equity_charges(qty, fill_price, side_to_charge, True)
+            res = calculate_indian_equity_charges(qty, fill_price, side_to_charge, True, broker=self.broker)
             trade_id = await self.db.save_trade(ticker, side, fill_price, qty, "LIVE", sl_abs, tp_abs, entry_charges=res["total"])
             
             # --- PLACE STOPLOSS_LIMIT ORDER ON THE EXCHANGE ---
@@ -1065,17 +1143,32 @@ class LiveTrader:
             else:
                 sl_limit = round(round((sl_trigger * 1.002) / 0.05) * 0.05, 2)
                 
-            sl_params = {
-                "exchange_segment": "nse_cm",
-                "trading_symbol": get_kotak_trading_symbol(ticker),
-                "transaction_type": "B" if sl_transactiontype == "BUY" else "S",
-                "order_type": "SL-M",
-                "product": "MIS",
-                "quantity": str(qty),
-                "validity": "DAY",
-                "price": "0",
-                "trigger_price": str(sl_trigger)
-            }
+            if self.broker == "FLATTRADE":
+                sl_params = {
+                    "buy_or_sell": "B" if sl_transactiontype == "BUY" else "S",
+                    "product_type": "I",
+                    "exchange": "NSE",
+                    "tradingsymbol": f"{ticker}-EQ",
+                    "quantity": qty,
+                    "discloseqty": 0,
+                    "price_type": "SL-M",
+                    "price": 0,
+                    "trigger_price": str(sl_trigger),
+                    "retention": "DAY",
+                    "remarks": "ML_TRADER_SL"
+                }
+            else:
+                sl_params = {
+                    "exchange_segment": "nse_cm",
+                    "trading_symbol": get_kotak_trading_symbol(ticker),
+                    "transaction_type": "B" if sl_transactiontype == "BUY" else "S",
+                    "order_type": "SL-M",
+                    "product": "MIS",
+                    "quantity": str(qty),
+                    "validity": "DAY",
+                    "price": "0",
+                    "trigger_price": str(sl_trigger)
+                }
             
             try:
                 sl_order_id = await self._retry_wrapper(self.client.place_order, **sl_params)
@@ -1135,7 +1228,7 @@ class LiveTrader:
                 # 2. Add/Subtract Net PnL (Value Change - Charges)
                 if side == "LONG":
                     # For Cash Balance: We only subtract Exit Charges here because Entry Charges were already subtracted at entry
-                    res = calculate_indian_equity_charges(qty, current_price, "SELL", True)
+                    res = calculate_indian_equity_charges(qty, current_price, "SELL", True, broker=self.broker)
                     net_pnl_for_cash = (qty * (current_price - entry_price)) - res["total"]
                     self.virtual_cash += net_pnl_for_cash
                     
@@ -1144,7 +1237,7 @@ class LiveTrader:
                     pnl = (current_price - entry_price) / entry_price if entry_price > 0 else 0.0
                 else:
                     # For Cash Balance: Net PnL = (Entry_Value - Exit_Value) - Exit_Charges
-                    res = calculate_indian_equity_charges(qty, current_price, "BUY", True)
+                    res = calculate_indian_equity_charges(qty, current_price, "BUY", True, broker=self.broker)
                     net_pnl_for_cash = (qty * (entry_price - current_price)) - res["total"]
                     self.virtual_cash += net_pnl_for_cash
                     
@@ -1181,7 +1274,10 @@ class LiveTrader:
             if sl_order_id:
                 try:
                     logger.info(f"Cancelling exchange-side stop-loss order {sl_order_id} for {ticker}")
-                    await self._retry_wrapper(self.client.cancel_order, order_id=str(sl_order_id), amo="NO")
+                    if self.broker == "FLATTRADE":
+                        await self._retry_wrapper(self.client.cancel_order, orderno=str(sl_order_id))
+                    else:
+                        await self._retry_wrapper(self.client.cancel_order, order_id=str(sl_order_id), amo="NO")
                 except Exception as e:
                     logger.warning(f"Failed to cancel stop loss order {sl_order_id} for {ticker}: {e}")
 
@@ -1195,11 +1291,11 @@ class LiveTrader:
             
             if side == "LONG":
                 pnl = (ltp - entry_price) / entry_price
-                res = calculate_indian_equity_charges(qty, ltp, "SELL", True)
+                res = calculate_indian_equity_charges(qty, ltp, "SELL", True, broker=self.broker)
                 net_pnl_val = (qty * ltp - res["total"]) - (qty * entry_price + pos.get("entry_charges", 0))
             else:
                 pnl = (entry_price - ltp) / entry_price
-                res = calculate_indian_equity_charges(qty, ltp, "BUY", True)
+                res = calculate_indian_equity_charges(qty, ltp, "BUY", True, broker=self.broker)
                 net_pnl_val = (qty * entry_price - pos.get("entry_charges", 0)) - (qty * ltp + res["total"])
                 
             await self.db.close_trade(pos["id"], ltp, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
@@ -1447,15 +1543,24 @@ class LiveTrader:
     async def _reconcile_exchange_positions(self):
         if self.paper_mode: return
         try:
-            logger.info("🔍 Running Startup Angel One Position Reconciliation...")
-            res = await self._retry_wrapper(self.client.positions)
+            logger.info(f"🔍 Running Startup {self.broker} Position Reconciliation...")
             live_holdings = {}
-            if res and res.get('status') and res.get('data'):
-                for p in res['data']:
-                    sym = p.get('tradingsymbol', '').replace('-EQ', '')
-                    net_qty = int(p.get('netqty', 0))
-                    if net_qty > 0:
-                        live_holdings[sym] = net_qty
+            if self.broker == "FLATTRADE":
+                res = await self._retry_wrapper(self.client.get_positions)
+                if res and isinstance(res, list):
+                    for p in res:
+                        sym = p.get('tsym', '').replace('-EQ', '')
+                        net_qty = int(p.get('netqty', 0))
+                        if net_qty > 0:
+                            live_holdings[sym] = net_qty
+            else:
+                res = await self._retry_wrapper(self.client.positions)
+                if res and res.get('status') and res.get('data'):
+                    for p in res['data']:
+                        sym = p.get('tradingsymbol', '').replace('-EQ', '')
+                        net_qty = int(p.get('netqty', 0))
+                        if net_qty > 0:
+                            live_holdings[sym] = net_qty
             
             discrepancies = []
             for sym, pos in self.positions.items():
@@ -1526,6 +1631,10 @@ class LiveTrader:
                 now = get_now_ist()
                 p_type = "PAPER" if self.paper_mode else "LIVE"
                 
+                # Fetch total trades taken today to enforce strict daily limit
+                daily_stats = await self.db.get_daily_stats(p_type)
+                self.daily_trades_count = daily_stats.get("trades_count", 0)
+                
                 # Check persistent state on fresh start
                 if self.opening_balance is None:
                     # Initialize state from DB
@@ -1577,8 +1686,8 @@ class LiveTrader:
                     
                     # Force proactive re-authentication for the new trading day
                     if not self.paper_mode:
-                        logger.info("Forcing Kotak Neo re-authentication for the new trading day...")
-                        new_client = get_kotak_client()
+                        logger.info(f"Forcing {self.broker} re-authentication for the new trading day...")
+                        new_client = self._get_broker_client(force_new=True)
                         if new_client:
                             self.client = new_client
                             logger.info("Daily re-authentication successful. Restarting WebSocket Sidecar...")
@@ -1824,9 +1933,9 @@ class LiveTrader:
                             logger.info(f"🎯 Daily Profit Locked today (+₹500 met). Skipping new entry for {t} to protect gains.")
                             continue
 
-                        # POSITION CAP: Do not open more than MAX_PAPER_POSITIONS at once
-                        if len(self.positions) >= MAX_PAPER_POSITIONS:
-                            logger.info(f"📊 Position cap reached ({MAX_PAPER_POSITIONS}). Skipping further entries this cycle.")
+                        # MAX OPEN POSITIONS CAP: Max 2 positions simultaneously
+                        if len(self.positions) >= MAX_PAPER_POSITIONS or getattr(self, "daily_trades_count", 0) >= MAX_PAPER_POSITIONS:
+                            logger.info(f"📊 Max open positions cap reached ({MAX_PAPER_POSITIONS}). Skipping further entries.")
                             break
 
                         # 1. DAILY STOP-LOSS BLACKLIST: Skip if this ticker hit stop loss earlier today

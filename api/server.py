@@ -42,7 +42,7 @@ except Exception as e:
     logger.warning(f"Could not load pre-trained models. Please run src/train_worker.py first. Error: {e}")
 
 class PredictionRequest(BaseModel):
-    ticker: str = "AAPL"
+    ticker: str = "RELIANCE"
     interval: str = "1h"
     period: str = "730d"
 
