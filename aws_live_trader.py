@@ -996,7 +996,9 @@ class LiveTrader:
                 current_price = float((info or {}).get('last_price', 0.0))
             
             # Marketable Limit Order (LMT required by Flattrade for API orders)
-            limit_price = round(current_price * 1.002, 2) if (side in ["BUY", "LONG"]) else round(current_price * 0.998, 2)
+            raw_limit_price = current_price * 1.002 if (side in ["BUY", "LONG"]) else current_price * 0.998
+            # Strict 0.05 NSE Tick Size Rounding (e.g., 730.59 -> 730.60)
+            limit_price = round(round(raw_limit_price / 0.05) * 0.05, 2)
             
             market_params = {
                 "buy_or_sell": "B" if side in ["BUY", "LONG"] else "S",
@@ -1012,7 +1014,22 @@ class LiveTrader:
             }
             resp = await self._retry_wrapper(self.client.place_order, **market_params)
             if isinstance(resp, dict) and resp.get("stat") == "Ok" and "norenordno" in resp:
-                return str(resp["norenordno"])
+                ord_no = str(resp["norenordno"])
+                await asyncio.sleep(0.5) # Wait 500ms for exchange ORA check
+                try:
+                    book = await self._retry_wrapper(self.client.get_order_book)
+                    if isinstance(book, list):
+                        for o in book:
+                            if str(o.get("norenordno")) == ord_no:
+                                if o.get("status") == "REJECTED":
+                                    rej_reason = o.get("rejreason", "Unknown ORA rejection")
+                                    logger.error(f"Flattrade Exchange Order REJECTED for {ticker}: {rej_reason}")
+                                    raise Exception(f"Flattrade Exchange REJECTED: {rej_reason}")
+                except Exception as ex:
+                    if "Flattrade Exchange REJECTED" in str(ex):
+                        raise ex
+                    logger.warning(f"Could not verify order book status for {ord_no}: {ex}")
+                return ord_no
             raise Exception(f"Flattrade Order Rejected: {resp}")
         else:
             market_params = {
@@ -1120,6 +1137,8 @@ class LiveTrader:
 
             # LIVE SMART EXECUTION
             order_id = await self._limit_chaser(ticker, trans_type, qty)
+            if not order_id:
+                raise Exception(f"Broker order submission failed for {ticker} (order_id is None)")
             fill_price = await self.get_live_price(ticker)
             
             # Recalculate SL/TP based on fill price
@@ -1584,11 +1603,11 @@ class LiveTrader:
         while self.running:
             try:
                 now = get_now_ist()
-                is_square_off_time = (now.hour == 15 and now.minute >= 10) or (now.hour > 15)
+                is_square_off_time = (now.hour == 14 and now.minute >= 55) or (now.hour >= 15)
                 
                 if not is_market_holiday() and is_square_off_time:
                     if self.positions or self.shadow_positions:
-                        msg = "🕒 <b>INTRADAY SQUARE-OFF (3:10 PM)</b>\nClosing all remaining positions for the day."
+                        msg = "🕒 <b>INTRADAY SQUARE-OFF (2:55 PM)</b>\nClosing all remaining positions prior to broker RMS."
                         logger.info(msg)
                         if 'telegram_bot' in globals():
                             await telegram_bot.send_message(msg)
