@@ -24,9 +24,10 @@ def reconcile():
         return
 
     total_realized_pnl = 0.0
+    total_unrealized_mtm = 0.0
     
-    print(f"{'SYMBOL':<15} {'BUY QTY':<10} {'BUY AVG':<10} {'SELL QTY':<10} {'SELL AVG':<10} {'REALIZED PnL (₹)':<18} {'STATUS'}")
-    print("-" * 85)
+    print(f"{'SYMBOL':<12} {'BUY QTY':<8} {'BUY AVG':<8} {'SELL QTY':<8} {'SELL AVG':<8} {'REALIZED PnL':<16} {'UNREALIZED MTM':<18} {'STATUS'}")
+    print("-" * 105)
     
     for p in positions:
         if not isinstance(p, dict): continue
@@ -47,15 +48,32 @@ def reconcile():
             
         total_realized_pnl += realized_pnl
         
+        # Calculate Live Unrealized MTM for Open positions
+        ltp = float(p.get("lp", 0.0))
         net_qty = int(p.get("netqty", 0))
+        if net_qty != 0 and ltp > 0:
+            if net_qty < 0: # SHORT position
+                sell_avg_p = float(p.get("daysellavgprc", 0.0))
+                unrealized_mtm = (sell_avg_p - ltp) * abs(net_qty)
+            else: # LONG position
+                buy_avg_p = float(p.get("daybuyavgprc", 0.0))
+                unrealized_mtm = (ltp - buy_avg_p) * abs(net_qty)
+        else:
+            unrealized_mtm = 0.0
+            
+        total_unrealized_mtm += unrealized_mtm
+        
         status_str = "CLOSED" if net_qty == 0 else f"OPEN ({net_qty})"
         pnl_str = f"+₹{realized_pnl:.2f}" if realized_pnl >= 0 else f"-₹{abs(realized_pnl):.2f}"
+        mtm_str = f"+₹{unrealized_mtm:.2f}" if unrealized_mtm >= 0 else f"-₹{abs(unrealized_mtm):.2f}"
         
-        print(f"{sym:<15} {buy_qty:<10} ₹{buy_avg:<9.2f} {sell_qty:<10} ₹{sell_avg:<9.2f} {pnl_str:<18} {status_str}")
+        print(f"{sym:<12} {buy_qty:<8} ₹{buy_avg:<8.2f} {sell_qty:<8} ₹{sell_avg:<8.2f} {pnl_str:<16} {mtm_str:<18} {status_str}")
         
-    print("-" * 85)
+    print("-" * 105)
     net_pnl_formatted = f"+₹{total_realized_pnl:.2f}" if total_realized_pnl >= 0 else f"-₹{abs(total_realized_pnl):.2f}"
+    total_mtm_formatted = f"+₹{total_unrealized_mtm:.2f}" if total_unrealized_mtm >= 0 else f"-₹{abs(total_unrealized_mtm):.2f}"
     print(f"TOTAL REALIZED TRADE PnL TODAY: {net_pnl_formatted}")
+    print(f"TOTAL UNREALIZED MTM TODAY:     {total_mtm_formatted}")
     if isinstance(limits, dict):
         print(f"FLATTRADE NET CASH BALANCE: ₹{limits.get('cash', '0.00')}")
     print("=======================================================\n")
