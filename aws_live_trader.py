@@ -275,6 +275,8 @@ class LiveTrader:
 
     def _start_websocket_sidecar(self):
         """Starts the Kotak Neo WebSocket in a background thread."""
+        if self.broker == "FLATTRADE":
+            return
         try:
             tokens_to_subscribe = []
             for t, info in self.angel_info.items():
@@ -1959,9 +1961,9 @@ class LiveTrader:
 
                         # 1. Macro Regime Adjustment
                         if pred == 1 and self.market_regime == "BEARISH":
-                            dynamic_threshold = 0.95  # Hard to go LONG in a Bear market
+                            dynamic_threshold = 0.895  # Calibrated: High bar in Bear market, but lets top momentum (e.g. 90%+) through
                         elif pred == 0 and self.market_regime == "BULLISH":
-                            dynamic_threshold = 0.95  # Hard to go SHORT in a Bull market
+                            dynamic_threshold = 0.895  # Calibrated: High bar to go SHORT in Bull market
                         elif pred == 1 and self.market_regime == "BULLISH":
                             dynamic_threshold = 0.80  # Easier to go LONG in Bull
                         elif pred == 0 and self.market_regime == "BEARISH":
@@ -1971,8 +1973,8 @@ class LiveTrader:
                         adx_val = sig.get("ADX_14", 25.0)
                         chop_val = sig.get("CHOP_14", 50.0)
                         if adx_val < 20.0 or chop_val > 50.0:
-                            # Raise threshold significantly if market is choppy
-                            dynamic_threshold = max(dynamic_threshold, 0.92)
+                            # Raise threshold moderately if market is choppy
+                            dynamic_threshold = max(dynamic_threshold, 0.875)
 
                         # Final Confidence Gate
                         if conf < dynamic_threshold:
