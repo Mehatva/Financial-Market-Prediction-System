@@ -678,18 +678,18 @@ class LiveTrader:
             account = await self.get_account_info()
             params = self.get_adaptive_params(account["portfolio_value"])
             
-            # Signal Flip Logic (Exit if strong opposite signal appears)
+            # Signal Flip Logic (Exit ONLY if overwhelming opposite reversal signal appears)
             if signals and ticker in signals:
                 sig = signals[ticker].get("Ensemble Voter", {})
                 conf = sig.get("confidence", 0.0)
                 pred = sig.get("prediction")
                 
-                # ASYMMETRIC FLIP: Exit if opposite signal is > 55%
-                if (pos_type == "LONG" and pred == 0 and conf >= 0.55) or \
-                   (pos_type == "SHORT" and pred == 1 and conf >= 0.55):
-                    # Always flip on high confidence signal regardless of PnL
+                # In Swing Delivery Trading, we let positions breathe through normal candle consolidations.
+                # Only exit early on a true high-conviction signal reversal (>= 88% confidence).
+                if (pos_type == "LONG" and pred == 0 and conf >= 0.88) or \
+                   (pos_type == "SHORT" and pred == 1 and conf >= 0.88):
                     pnl_raw = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
-                    logger.info(f"🔄 ASYMMETRIC FLIP triggered for {ticker} (Conf: {conf*100:.1f}%, PnL: {pnl_raw*100:.2f}%)")
+                    logger.info(f"🔄 HIGH CONVICTION SIGNAL REVERSAL triggered for {ticker} (Conf: {conf*100:.1f}%, PnL: {pnl_raw*100:.2f}%)")
                     await self.place_exit_order(ticker, reason="SIGNAL FLIP")
                     continue
             
@@ -764,11 +764,8 @@ class LiveTrader:
                     # Original Trailing Stop logic via Software (Callback)
                     callback_pct = abs(best_price - current_price) / best_price if best_price > 0 else 0.0
                     
-                    # EOD Tightening: Cut trailing stop breathing room in half after 2:45 PM
-                    now = get_now_ist()
+                    # Trailing Stop threshold based on ATR / adaptive parameters
                     current_trail_threshold = pos.get("atr_trail_pct", params["trail_callback_pct"])
-                    if now.hour >= 15 or (now.hour == 14 and now.minute >= 45):
-                        current_trail_threshold = current_trail_threshold / 2.0
                         
                     if callback_pct >= current_trail_threshold:
                         # Fee awareness: Ensure trailing stop yields positive net profit (covers fees of ~0.11%)
