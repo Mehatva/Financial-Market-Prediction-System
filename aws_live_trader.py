@@ -78,12 +78,16 @@ MAX_DAILY_DRAWDOWN_PCT = 0.05
 
 ET_TZ = pytz.timezone("Asia/Kolkata")
 
-# Sector mapping to prevent over-concentration in a single sector
 TICKER_SECTORS = {
-    # IT
-    "TCS": "IT", "INFY": "IT",
+    # IT & Electronics
+    "TCS": "IT", "INFY": "IT", "HCLTECH": "IT", "PERSISTENT": "IT", "COFORGE": "IT", "DIXON": "ELECTRONICS",
     # Banking & Financial Services
-    "HDFCBANK": "BANKING", "ICICIBANK": "BANKING", "SBIN": "BANKING", "PNB": "BANKING", "IDFCFIRSTB": "BANKING", "IRFC": "BANKING",
+    "HDFCBANK": "BANKING", "ICICIBANK": "BANKING", "SBIN": "BANKING", "PNB": "BANKING", "IDFCFIRSTB": "BANKING",
+    "KOTAKBANK": "BANKING", "AXISBANK": "BANKING", "BAJFINANCE": "FINANCE", "IRFC": "FINANCE", "RECLTD": "FINANCE", "PFC": "FINANCE",
+    # Defense & Capital Goods
+    "BEL": "DEFENSE", "HAL": "DEFENSE", "SIEMENS": "CAPGOODS", "BHEL": "CAPGOODS",
+    # Retail / Consumer
+    "TRENT": "CONSUMER", "ZOMATO": "CONSUMER",
     # Metals & Mining
     "TATASTEEL": "METALS", "HINDALCO": "METALS", "JSWSTEEL": "METALS",
     # Power & Utilities
@@ -94,10 +98,8 @@ TICKER_SECTORS = {
     "M&M": "AUTO", "TATAMOTORS": "AUTO",
     # Pharma
     "SUNPHARMA": "PHARMA",
-    # Infrastructure & Capital Goods
-    "LT": "INFRA", "BHEL": "INFRA", "GMRINFRA": "INFRA", "RVNL": "INFRA", "ADANIENT": "INFRA",
-    # Consumer & Internet
-    "ZOMATO": "CONSUMER"
+    # Infrastructure & Telecom
+    "LT": "INFRA", "GMRINFRA": "INFRA", "RVNL": "INFRA", "ADANIENT": "INFRA", "BHARTIARTL": "TELECOM"
 }
 
 KOTAK_SYMBOL_MAP = {
@@ -352,6 +354,25 @@ class LiveTrader:
                     asym = f"{symbol}-EQ" if not symbol.endswith("-EQ") else symbol
                     self.angel_info[symbol] = {"symbol": asym, "token": token}
                     logger.info(f"DB SYNC: Loaded {symbol} token {token} from database.")
+
+            # Dynamic Token Resolution via Flattrade searchscrip for any remaining tickers
+            if self.broker == "FLATTRADE" and self.client:
+                for symbol in self.tickers:
+                    if symbol not in self.angel_info or not self.angel_info[symbol].get("token"):
+                        try:
+                            res = await asyncio.to_thread(self.client.searchscrip, "NSE", symbol)
+                            if res and isinstance(res, dict) and res.get("stat") == "Ok":
+                                for val in res.get("values", []):
+                                    if val.get("tsym") == f"{symbol}-EQ" or val.get("symname") == symbol:
+                                        tok = val.get("token")
+                                        if tok:
+                                            asym = f"{symbol}-EQ"
+                                            self.angel_info[symbol] = {"symbol": asym, "token": tok}
+                                            await self.db.update_ticker_token(symbol, str(tok))
+                                            logger.info(f"FLATTRADE AUTO-RESOLVE: Mapped {symbol} -> Token {tok}")
+                                            break
+                        except Exception as e:
+                            logger.warning(f"Could not auto-resolve Flattrade token for {symbol}: {e}")
 
             portfolio_type = "PAPER" if self.paper_mode else "LIVE"
             paper_bal = await self.db.get_true_balance(portfolio_type)
@@ -987,7 +1008,7 @@ class LiveTrader:
             if price > 0: prices[ticker] = price
         return prices
 
-    async def _limit_chaser(self, ticker: str, side: str, qty: int, max_retries: int = 3) -> str:
+    async def _limit_chaser(self, ticker: str, side: str, qty: int, product_type: str = "C", max_retries: int = 3) -> str:
         """
         Attempts to fill an order using a Limit Chaser strategy.
         Places a LIMIT order at LTP and moves it if not filled.
@@ -1007,7 +1028,7 @@ class LiveTrader:
             
             market_params = {
                 "buy_or_sell": "B" if side in ["BUY", "LONG"] else "S",
-                "product_type": "C", # CNC (Cash & Carry / Delivery for Swing Momentum)
+                "product_type": product_type, # "C" for CNC (Delivery), "M" for MIS (Intraday)
                 "exchange": "NSE",
                 "tradingsymbol": f"{ticker}-EQ",
                 "quantity": str(qty),
@@ -1015,7 +1036,7 @@ class LiveTrader:
                 "price_type": "LMT",
                 "price": limit_price,
                 "retention": "DAY",
-                "remarks": "ML_SWING"
+                "remarks": "ML_SWING" if product_type == "C" else "ML_INTRADAY"
             }
             resp = await self._retry_wrapper(self.client.place_order, **market_params)
             if isinstance(resp, dict) and resp.get("stat") == "Ok" and "norenordno" in resp:
@@ -1042,7 +1063,7 @@ class LiveTrader:
                 "trading_symbol": get_kotak_trading_symbol(ticker),
                 "transaction_type": "B" if side == "BUY" or side == "LONG" else "S",
                 "order_type": "MKT",
-                "product": "CNC", # Delivery for Swing Momentum
+                "product": "CNC" if product_type == "C" else "MIS",
                 "quantity": str(qty),
                 "validity": "DAY",
                 "price": "0"
@@ -1071,9 +1092,11 @@ class LiveTrader:
             leverage = params["leverage"]
             max_alloc = params["max_alloc"]
             
-            # --- DYNAMIC SL/TP CALCULATION (1:2 ASYMMETRIC REWARD-TO-RISK) ---
-            # Force LONG for Cash Equity Delivery
-            side = "LONG"
+            # --- PRODUCT TYPE DETERMINATION ---
+            # LONG = Cash Equity Delivery (CNC Swing)
+            # SHORT = Intraday Margin (MIS, auto-squared-off at 3:10 PM)
+            is_intraday = (side == "SHORT")
+            product_type = "M" if is_intraday else "C"
             
             # Default to Adaptive Tier % (Swing Momentum: 1.8% SL, 5.5% TP)
             sl_val = current_price * params["sl_pct"]
@@ -1085,27 +1108,33 @@ class LiveTrader:
             
             if meta and "ATR_14" in meta:
                 atr = float(meta["ATR_14"])
-                # Volatility-adjusted Swing Stop (1.5% to 2.2%)
+                # Volatility-adjusted Stop (1.5% to 2.2%)
                 dynamic_sl = atr * 1.5
                 min_sl = current_price * 0.0150
                 max_sl = current_price * 0.0220
                 sl_val = max(min_sl, min(max_sl, dynamic_sl))
 
-                # Volatility-adjusted Swing Target (3:1 R:R, 4.5% to 7.5%)
-                dynamic_tp = atr * 4.0
-                min_tp = current_price * 0.0450
-                max_tp = current_price * 0.0750
+                # Volatility-adjusted Target (3:1 R:R for Long Swings; 2.5:1 for Intraday Shorts)
+                if is_intraday:
+                    dynamic_tp = atr * 2.5
+                    min_tp = current_price * 0.0250
+                    max_tp = current_price * 0.0450
+                else:
+                    dynamic_tp = atr * 4.0
+                    min_tp = current_price * 0.0450
+                    max_tp = current_price * 0.0750
                 tp_val = max(min_tp, min(max_tp, dynamic_tp))
                 
                 # --- ATR TRAILING STOP ---
                 raw_atr_trail = (atr * 1.0) / current_price
                 atr_trail_pct = max(0.0100, min(0.0180, raw_atr_trail))
                 
-                logger.info(f"🛡️ 3:1 Swing R:R for {ticker} | SL: ₹{sl_val:.2f} ({sl_val/current_price*100:.2f}%) | TP: ₹{tp_val:.2f} ({tp_val/current_price*100:.2f}%) | Trail: {atr_trail_pct*100:.2f}%")
+                trade_label = "INTRADAY MIS SHORT" if is_intraday else "SWING CNC LONG"
+                logger.info(f"🛡️ {trade_label} for {ticker} | SL: ₹{sl_val:.2f} ({sl_val/current_price*100:.2f}%) | TP: ₹{tp_val:.2f} ({tp_val/current_price*100:.2f}%) | Trail: {atr_trail_pct*100:.2f}%")
             else:
                 atr_trail_pct = params["trail_callback_pct"]
 
-            # --- SWING SNIPER ALLOCATION (1x Cash Delivery, No 5x Leverage) ---
+            # --- POSITION SIZING (Safe 1x Cash Allocation) ---
             dollar_amount = available_cash * params["max_alloc"]
             qty = int(dollar_amount // current_price)
             if qty < 1: 
@@ -1113,23 +1142,29 @@ class LiveTrader:
                 return None
             
             total_risk_inr = qty * sl_val
-            logger.info(f"🎯 Swing Position Sizing for {ticker}: {qty} shares @ ₹{current_price:.2f} | Max Risk: ₹{total_risk_inr:.2f} | Total Investment: ₹{qty*current_price:,.2f}")
+            logger.info(f"🎯 Position Sizing for {ticker} ({side}): {qty} shares @ ₹{current_price:.2f} | Max Risk: ₹{total_risk_inr:.2f} | Allocation: ₹{qty*current_price:,.2f}")
 
-            sl_abs = round(current_price - sl_val, 2)
-            tp_abs = round(current_price + tp_val, 2)
-            trans_type = "BUY"
+            if side == "LONG":
+                sl_abs = round(current_price - sl_val, 2)
+                tp_abs = round(current_price + tp_val, 2)
+                trans_type = "BUY"
+            else: # SHORT (Intraday MIS)
+                sl_abs = round(current_price + sl_val, 2)
+                tp_abs = round(current_price - tp_val, 2)
+                trans_type = "SELL"
 
             if self.paper_mode:
-                res = calculate_indian_equity_charges(qty, current_price, "BUY", is_intraday=False, broker=self.broker)
+                res = calculate_indian_equity_charges(qty, current_price, trans_type, is_intraday=is_intraday, broker=self.broker)
                 trade_id = await self.db.save_trade(ticker, side, current_price, qty, "PAPER", sl_abs, tp_abs, entry_charges=res["total"])
                 self.positions[ticker] = {
                     "id": trade_id, "qty": qty, "entry_price": current_price, "best_price": current_price,
                     "symbol": f"{ticker}-EQ", "token": "KOTAK", "sl": sl_abs, "tp": tp_abs, 
                     "type": side, "variety": "PAPER", "entry_time": get_now_ist(), "entry_charges": res["total"],
-                    "leverage": leverage, "atr_trail_pct": atr_trail_pct
+                    "leverage": leverage, "atr_trail_pct": atr_trail_pct, "is_intraday": is_intraday
                 }
                 signal = await self.db.get_latest_signal(ticker)
-                await telegram_bot.send_trade_alert(ticker, f"PAPER {side} (SWING)", current_price, confidence, "AI SIGNAL", meta=signal.get("meta") if signal else {})
+                alert_type = f"PAPER {side} ({'INTRADAY' if is_intraday else 'SWING'})"
+                await telegram_bot.send_trade_alert(ticker, alert_type, current_price, confidence, "AI SIGNAL", meta=signal.get("meta") if signal else {})
                 
                 # 1x Cash Deduction
                 margin_required = qty * current_price
@@ -1138,30 +1173,39 @@ class LiveTrader:
                 await self._save_paper_state()
                 return trade_id
 
-            # LIVE SMART EXECUTION (CNC DELIVERY)
-            order_id = await self._limit_chaser(ticker, trans_type, qty)
+            # LIVE SMART EXECUTION
+            order_id = await self._limit_chaser(ticker, trans_type, qty, product_type=product_type)
             if not order_id:
                 raise Exception(f"Broker order submission failed for {ticker} (order_id is None)")
             fill_price = await self.get_live_price(ticker)
             if fill_price <= 0:
                 fill_price = current_price
             
-            sl_abs = round(fill_price - sl_val, 2)
-            tp_abs = round(fill_price + tp_val, 2)
+            if side == "LONG":
+                sl_abs = round(fill_price - sl_val, 2)
+                tp_abs = round(fill_price + tp_val, 2)
+            else:
+                sl_abs = round(fill_price + sl_val, 2)
+                tp_abs = round(fill_price - tp_val, 2)
 
-            res = calculate_indian_equity_charges(qty, fill_price, "BUY", is_intraday=False, broker=self.broker)
+            res = calculate_indian_equity_charges(qty, fill_price, trans_type, is_intraday=is_intraday, broker=self.broker)
             trade_id = await self.db.save_trade(ticker, side, fill_price, qty, "LIVE", sl_abs, tp_abs, entry_charges=res["total"])
             
-            # --- PLACE STOPLOSS_LIMIT ORDER ON THE EXCHANGE (CNC) ---
+            # --- PLACE STOPLOSS_LIMIT ORDER ON THE EXCHANGE ---
             sl_order_id = None
-            sl_transactiontype = "SELL"
-            sl_trigger = round(round(sl_abs / 0.05) * 0.05, 2)
-            sl_limit = round(round((sl_trigger * 0.998) / 0.05) * 0.05, 2)
+            if side == "LONG":
+                sl_transactiontype = "SELL"
+                sl_trigger = round(round(sl_abs / 0.05) * 0.05, 2)
+                sl_limit = round(round((sl_trigger * 0.998) / 0.05) * 0.05, 2)
+            else:
+                sl_transactiontype = "BUY"
+                sl_trigger = round(round(sl_abs / 0.05) * 0.05, 2)
+                sl_limit = round(round((sl_trigger * 1.002) / 0.05) * 0.05, 2)
                 
             if self.broker == "FLATTRADE":
                 sl_params = {
-                    "buy_or_sell": "S",
-                    "product_type": "C", # CNC Delivery
+                    "buy_or_sell": sl_transactiontype,
+                    "product_type": product_type,
                     "exchange": "NSE",
                     "tradingsymbol": f"{ticker}-EQ",
                     "quantity": qty,
@@ -1170,15 +1214,15 @@ class LiveTrader:
                     "price": 0,
                     "trigger_price": str(sl_trigger),
                     "retention": "DAY",
-                    "remarks": "ML_SWING_SL"
+                    "remarks": "ML_SWING_SL" if not is_intraday else "ML_MIS_SL"
                 }
             else:
                 sl_params = {
                     "exchange_segment": "nse_cm",
                     "trading_symbol": get_kotak_trading_symbol(ticker),
-                    "transaction_type": "S",
+                    "transaction_type": sl_transactiontype,
                     "order_type": "SL-M",
-                    "product": "CNC",
+                    "product": "CNC" if not is_intraday else "MIS",
                     "quantity": str(qty),
                     "validity": "DAY",
                     "price": "0",
@@ -1190,7 +1234,7 @@ class LiveTrader:
                 if isinstance(sl_order_id, dict) and sl_order_id.get("stat") == "Not_Ok":
                     logger.error(f"Failed to place SL-M order for {ticker}: {sl_order_id.get('errMsg', sl_order_id)}")
                 if sl_order_id:
-                    actual_id = sl_order_id.get("nOrdNo") if isinstance(sl_order_id, dict) else sl_order_id
+                    actual_id = sl_order_id.get("nOrdNo") or sl_order_id.get("norenordno") if isinstance(sl_order_id, dict) else sl_order_id
                     logger.info(f"Exchange stop-loss order placed successfully. ID: {actual_id}")
                     await self.db.update_sl_order_id(trade_id, actual_id)
                     sl_order_id = actual_id
@@ -1201,16 +1245,18 @@ class LiveTrader:
             self.positions[ticker] = {
                 "id": trade_id, "qty": qty, "entry_price": fill_price, "sl": sl_abs, "tp": tp_abs, 
                 "type": side, "order_id": order_id, "variety": "SMART_LIMIT", "entry_charges": res["total"],
-                "leverage": leverage, "sl_order_id": sl_order_id, "atr_trail_pct": atr_trail_pct
+                "leverage": leverage, "sl_order_id": sl_order_id, "atr_trail_pct": atr_trail_pct,
+                "is_intraday": is_intraday
             }
             signal = await self.db.get_latest_signal(ticker)
-            await telegram_bot.send_trade_alert(ticker, f"LIVE {side} (SMART)", fill_price, confidence, "BOT MANAGED", meta=signal.get("meta") if signal else {})
+            alert_label = f"LIVE {side} ({'INTRADAY' if is_intraday else 'SWING'})"
+            await telegram_bot.send_trade_alert(ticker, alert_label, fill_price, confidence, "BOT MANAGED", meta=signal.get("meta") if signal else {})
             self._save_paper_state()
             return order_id
         except Exception as e:
             import traceback
-            logger.error(f"Buy order failed: {e}\n{traceback.format_exc()}")
-            await telegram_bot.send_error_alert("ORDER FAILED", f"Failed to buy {ticker}: {e}")
+            logger.error(f"Entry order failed for {ticker}: {e}\n{traceback.format_exc()}")
+            await telegram_bot.send_error_alert("ORDER FAILED", f"Failed to enter {ticker}: {e}")
             return None
 
     async def place_exit_order(self, ticker: str, reason: str = "SIGNAL", confidence: float = 0.0):
@@ -1297,8 +1343,10 @@ class LiveTrader:
                     logger.warning(f"Failed to cancel stop loss order {sl_order_id} for {ticker}: {e}")
 
             # SMART EXIT (Limit Chaser)
+            is_intraday = (side == "SHORT")
+            product_type = "M" if is_intraday else "C"
             trans_type = "SELL" if side == "LONG" else "BUY"
-            order_id = await self._limit_chaser(ticker, trans_type, qty)
+            order_id = await self._limit_chaser(ticker, trans_type, qty, product_type=product_type)
             ltp = await self.get_live_price(ticker)
             
             if ltp <= 0:
@@ -1310,7 +1358,7 @@ class LiveTrader:
                 net_pnl_val = (qty * ltp - res["total"]) - (qty * entry_price + pos.get("entry_charges", 0))
             else:
                 pnl = (entry_price - ltp) / entry_price
-                res = calculate_indian_equity_charges(qty, ltp, "BUY", is_intraday=False, broker=self.broker)
+                res = calculate_indian_equity_charges(qty, ltp, "BUY", is_intraday=True, broker=self.broker)
                 net_pnl_val = (qty * entry_price - pos.get("entry_charges", 0)) - (qty * ltp + res["total"])
                 
             await self.db.close_trade(pos["id"], ltp, pnl, exit_charges=res["total"], net_pnl_val=net_pnl_val)
@@ -1370,7 +1418,7 @@ class LiveTrader:
                 res = await asyncio.to_thread(self.predictors[ticker].infer_live, last_row, weights=self.model_weights)
                 if res:
                     res["last_price"] = float(last_row['Close'].iloc[-1])
-                    for col in ['RSI_14', 'MACD', 'Sentiment_Proxy', 'ATR_14', 'ADX_14', 'CHOP_14']:
+                    for col in ['RSI_14', 'MACD', 'Sentiment_Proxy', 'ATR_14', 'ADX_14', 'CHOP_14', 'Relative_Strength_vs_Index']:
                         if col in last_row.columns: res[col] = float(last_row[col].iloc[-1])
                     ensemble = res.get("Ensemble Voter", {})
                     await self.db.log_signal(ticker, ensemble.get("prediction", 0), ensemble.get("confidence", 0.0), voter_split=ensemble.get("vote_split"), meta=res)
@@ -1569,6 +1617,23 @@ class LiveTrader:
                         net_qty = int(p.get('netqty', 0))
                         if net_qty != 0:
                             live_holdings[sym] = abs(net_qty)
+                # Multi-day Swing Trades (CNC / Delivery) roll into holdings / BTST on Day 2+
+                holdings_res = await self._retry_wrapper(self.client.get_holdings)
+                if holdings_res and isinstance(holdings_res, list):
+                    for h in holdings_res:
+                        total_holding = int(h.get('holdqty', 0)) + int(h.get('btstqty', 0))
+                        if total_holding <= 0:
+                            continue
+                        sym = None
+                        for exch_item in h.get('exch_tsym', []):
+                            raw_sym = exch_item.get('tsym', '').replace('-EQ', '')
+                            if exch_item.get('exch') == 'NSE':
+                                sym = raw_sym
+                                break
+                            elif not sym:
+                                sym = raw_sym
+                        if sym:
+                            live_holdings[sym] = total_holding
             else:
                 res = await self._retry_wrapper(self.client.positions)
                 if res and res.get('status') and res.get('data'):
@@ -1608,12 +1673,21 @@ class LiveTrader:
 
     async def _eod_monitor(self):
         """
-        Runs in parallel. In Swing Momentum Trading (CNC Delivery), positions are held
-        multi-day across sessions to capture 5%–8% trend expansions.
-        Auto square-off at 2:55 PM is disabled.
+        Runs in parallel.
+        - Multi-day Swing Trades (LONG / CNC Delivery) are held across sessions (no auto-exit).
+        - Intraday Trades (SHORT / MIS) MUST be squared off before 3:15 PM to comply with SEBI rules.
         """
         while self.running:
-            await asyncio.sleep(60)
+            try:
+                now = get_now_ist()
+                if is_market_open() and (now.hour == 15 and now.minute >= 10):
+                    for ticker, pos in list(self.positions.items()):
+                        if pos.get("type") == "SHORT":
+                            logger.info(f"🕒 EOD INTRADAY AUTO SQUARE-OFF for SHORT {ticker} at {now.strftime('%H:%M:%S')}")
+                            await self.place_exit_order(ticker, reason="INTRADAY EOD CLOSE")
+            except Exception as e:
+                logger.error(f"Error in EOD monitor: {e}")
+            await asyncio.sleep(30)
 
 
     async def run(self, run_once: bool = False):
@@ -1988,6 +2062,17 @@ class LiveTrader:
                         if atr_pct > 0 and atr_pct < 0.15:
                             logger.info(f"🚫 Volatility Gate: Skipped {t} (Conf {conf*100:.1f}%) because ATR is too low ({atr_pct:.2f}% < 0.15%). Insufficient range for intraday target.")
                             continue
+
+                        # 3. RELATIVE STRENGTH (RS vs Nifty 50) GATE:
+                        # For LONGS: require RS > 0 in Bearish/Neutral regimes (must be outperforming)
+                        # For SHORTS: require RS <= 0 in Bullish/Neutral regimes (must be underperforming)
+                        rs_val = sig.get("Relative_Strength_vs_Index", 0.0)
+                        if pred == 1 and self.market_regime in ["BEARISH", "NEUTRAL"] and rs_val < 0.0:
+                            logger.info(f"🚫 Relative Strength Gate: Skipped LONG {t} (Conf {conf*100:.1f}%) because RS vs Nifty is negative ({rs_val*100:+.2f}%). Lagging index.")
+                            continue
+                        elif pred == 0 and self.market_regime in ["BULLISH", "NEUTRAL"] and rs_val > 0.0:
+                            logger.info(f"🚫 Relative Strength Gate: Skipped SHORT {t} (Conf {conf*100:.1f}%) because RS vs Nifty is positive ({rs_val*100:+.2f}%). Stronger than index.")
+                            continue
                             
                         valid_candidates.append((t, sig, conf))
 
@@ -2048,12 +2133,17 @@ class LiveTrader:
                         prediction = ens.get("prediction")
                         confidence = min(1.0, ens.get("confidence", 0.0))
                         
-                        # In Cash Equity Swing Trading (CNC), only LONG Breakout Momentum is allowed
                         if prediction == 1:
                             logger.info(f"🚀 SWING LONG BREAKOUT TRIGGERED for {t} (Conf: {confidence*100:.1f}%)")
-                            await self.place_entry_order(t, side="LONG", current_price=sig.get("last_price", 0.0), confidence=confidence)
-                        else:
-                            logger.debug(f"Skipping {t}: Cash delivery swing trading only takes LONG momentum setups.")
+                            await self.place_entry_order(t, current_price=sig.get("last_price", 0.0), side="LONG", confidence=confidence)
+                        elif prediction == 0:
+                            # Intraday MIS Short Breakdown
+                            # Allow entries between 10:15 AM and 1:45 PM IST so trade has runway before 3:10 PM EOD square-off
+                            if now.hour < 13 or (now.hour == 13 and now.minute <= 45):
+                                logger.info(f"🔻 INTRADAY SHORT BREAKDOWN TRIGGERED for {t} (Conf: {confidence*100:.1f}%)")
+                                await self.place_entry_order(t, current_price=sig.get("last_price", 0.0), side="SHORT", confidence=confidence)
+                            else:
+                                logger.info(f"⏰ Skipped SHORT entry for {t} after 1:45 PM (Insufficient time before 3:10 PM EOD close).")
                         account = await self.get_account_info()
                 
                 await self.db.log_portfolio_state(account["portfolio_value"], account["cash"], 0.0, "PAPER" if self.paper_mode else "LIVE")
@@ -2080,7 +2170,10 @@ if __name__ == "__main__":
     DEFAULT_TICKERS = (
         "RELIANCE, TCS, INFY, HDFCBANK, ICICIBANK, LT, M&M, "
         "TATAMOTORS, SUNPHARMA, TATASTEEL, HINDALCO, JSWSTEEL, ADANIENT, "
-        "BAJFINANCE, NTPC, SBIN, BHARTIARTL, KOTAKBANK, AXISBANK"
+        "BAJFINANCE, NTPC, SBIN, BHARTIARTL, KOTAKBANK, AXISBANK, "
+        "TATAPOWER, BHEL, RVNL, IRFC, SUZLON, ONGC, COALINDIA, GAIL, "
+        "TRENT, BEL, HAL, DIXON, SIEMENS, PERSISTENT, COFORGE, HCLTECH, "
+        "PNB, IDFCFIRSTB, RECLTD, PFC"
     )
     
     parser.add_argument("--tickers", type=str, default=DEFAULT_TICKERS)
