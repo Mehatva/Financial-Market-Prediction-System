@@ -50,10 +50,11 @@ from src.utils import (
     IST, is_market_holiday
 )
 
-BROKER = os.getenv("BROKER", "KOTAK").upper()
-from src.analysis.charges import calculate_indian_equity_charges, get_net_proceeds
+from dotenv import load_dotenv
+load_dotenv(override=True)
 
-load_dotenv()
+from src.analysis.charges import calculate_indian_equity_charges, get_net_proceeds
+BROKER = os.getenv("BROKER", "KOTAK").upper()
 
 console = Console()
 # Setup Rotating Log Handler (5MB per file, 3 backups)
@@ -1028,7 +1029,7 @@ class LiveTrader:
             
             market_params = {
                 "buy_or_sell": "B" if side in ["BUY", "LONG"] else "S",
-                "product_type": product_type, # "C" for CNC (Delivery), "M" for MIS (Intraday)
+                "product_type": product_type, # "C" for CNC (Delivery), "I" for MIS (Intraday)
                 "exchange": "NSE",
                 "tradingsymbol": f"{ticker}-EQ",
                 "quantity": str(qty),
@@ -1096,7 +1097,7 @@ class LiveTrader:
             # LONG = Cash Equity Delivery (CNC Swing)
             # SHORT = Intraday Margin (MIS, auto-squared-off at 3:10 PM)
             is_intraday = (side == "SHORT")
-            product_type = "M" if is_intraday else "C"
+            product_type = "I" if is_intraday else "C"
             
             # Default to Adaptive Tier % (Swing Momentum: 1.8% SL, 5.5% TP)
             sl_val = current_price * params["sl_pct"]
@@ -1344,7 +1345,7 @@ class LiveTrader:
 
             # SMART EXIT (Limit Chaser)
             is_intraday = (side == "SHORT")
-            product_type = "M" if is_intraday else "C"
+            product_type = "I" if is_intraday else "C"
             trans_type = "SELL" if side == "LONG" else "BUY"
             order_id = await self._limit_chaser(ticker, trans_type, qty, product_type=product_type)
             ltp = await self.get_live_price(ticker)

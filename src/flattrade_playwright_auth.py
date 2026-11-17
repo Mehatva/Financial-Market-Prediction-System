@@ -133,6 +133,54 @@ async def get_request_code_headless(user_id, password, totp_secret, api_key):
             await page.keyboard.press("Enter")
             logger.info("Pressed Enter as last resort")
 
+        # --- Handle intermediate pages (e.g. "change your password" confirmation) ---
+        await asyncio.sleep(2)
+        if not request_code_holder["code"]:
+            try:
+                body_text = await page.inner_text("body")
+                if "change your password" in body_text.lower():
+                    logger.info("Detected password-change confirmation page. Clicking CONFIRM...")
+                    confirm_clicked = False
+                    for label in ["CONFIRM", "Confirm", "confirm", "OK", "Ok", "YES", "Yes", "Continue", "Proceed"]:
+                        try:
+                            btn = page.get_by_role("button", name=label, exact=False)
+                            if await btn.count() > 0:
+                                await btn.first.click()
+                                logger.info(f"Clicked confirm button: '{label}'")
+                                confirm_clicked = True
+                                break
+                        except Exception:
+                            continue
+                    if not confirm_clicked:
+                        # Try clicking any link/button with CONFIRM text
+                        try:
+                            confirm_el = page.locator("text=CONFIRM").first
+                            if await confirm_el.count() > 0:
+                                await confirm_el.click()
+                                logger.info("Clicked CONFIRM text element")
+                                confirm_clicked = True
+                        except Exception:
+                            pass
+                    if not confirm_clicked:
+                        # Last resort: click any visible button
+                        try:
+                            all_btns = page.locator("button:visible, a:visible")
+                            count = await all_btns.count()
+                            for idx in range(count):
+                                el = all_btns.nth(idx)
+                                txt = (await el.inner_text()).strip()
+                                if "confirm" in txt.lower() or "ok" in txt.lower():
+                                    await el.click()
+                                    logger.info(f"Clicked fallback confirm element: '{txt}'")
+                                    confirm_clicked = True
+                                    break
+                        except Exception:
+                            pass
+                    if confirm_clicked:
+                        await asyncio.sleep(2)  # Wait for page transition after confirm
+            except Exception as e:
+                logger.warning(f"Error checking for intermediate page: {e}")
+
         # --- Wait for request_code ---
         logger.info("Waiting for redirect with request_code...")
         for i in range(45):

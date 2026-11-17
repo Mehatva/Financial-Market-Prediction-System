@@ -8,8 +8,8 @@ from dotenv import load_dotenv
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# Load .env variables
-load_dotenv()
+# Load .env variables (override stale container environment variables)
+load_dotenv(override=True)
 
 _flattrade_instance = None
 
