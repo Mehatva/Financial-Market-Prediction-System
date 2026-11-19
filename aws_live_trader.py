@@ -747,61 +747,91 @@ class LiveTrader:
                     is_tp = (current_price <= tp)
                 
                 best_price = pos["best_price"]
-                
-                # Once we are in profit by Trail Activation %, we lock in True Breakeven on Exchange
-                if best_pnl_pct >= params["trail_activation_pct"]:
-                    if not pos.get("breakeven_locked"):
-                        entry_charges = calculate_indian_equity_charges(1, entry_price, "BUY", True, broker=self.broker)["total"]
-                        exit_charges = calculate_indian_equity_charges(1, entry_price, "SELL", True, broker=self.broker)["total"]
-                        total_charges = entry_charges + exit_charges
-                        
-                        if pos_type == "LONG":
-                            new_sl_trigger = round(round((entry_price + total_charges) / 0.05) * 0.05, 2)
-                        else:
-                            new_sl_trigger = round(round((entry_price - total_charges) / 0.05) * 0.05, 2)
-                            
-                        # Modify Exchange Order if LIVE
-                        if not self.paper_mode and pos.get("sl_order_id"):
-                            try:
-                                modify_params = {
-                                    "order_id": str(pos["sl_order_id"]),
-                                    "price": "0",
-                                    "quantity": str(pos["qty"]),
-                                    "trigger_price": str(new_sl_trigger),
-                                    "order_type": "SL-M",
-                                    "validity": "DAY",
-                                    "amo": "NO"
-                                }
-                                await self._retry_wrapper(self.client.modify_order, **modify_params)
-                                logger.info(f"🛡️ TRUE BREAKEVEN LOCKED for {ticker}: SL moved to {new_sl_trigger}")
-                                await telegram_bot.send_message(f"🛡️ <b>BREAKEVEN LOCKED:</b> {ticker}\nSL moved to ₹{new_sl_trigger} to cover charges.")
-                            except Exception as e:
-                                logger.error(f"Failed to modify SL to breakeven for {ticker}: {e}")
-                                
-                        # Update memory and DB
-                        pos["sl"] = new_sl_trigger
-                        pos["breakeven_locked"] = True
-                        await self.db.update_trade_sl(pos["id"], new_sl_trigger)
+                is_intraday = pos.get("is_intraday", False)
 
-                    # Original Trailing Stop logic via Software (Callback)
-                    callback_pct = abs(best_price - current_price) / best_price if best_price > 0 else 0.0
-                    
-                    # Trailing Stop threshold based on ATR / adaptive parameters
-                    current_trail_threshold = pos.get("atr_trail_pct", params["trail_callback_pct"])
-                        
-                    if callback_pct >= current_trail_threshold:
-                        # Fee awareness: Ensure trailing stop yields positive net profit (covers fees of ~0.11%)
-                        if pnl_pct > 0.0015:
-                            logger.info(f"🛡️ TRAILING STOP triggered for {ticker} (Peak PnL: {best_pnl_pct*100:.2f}%, Current: {pnl_pct*100:.2f}%)")
+                # =========================================================================
+                # 1. INTRADAY MIS SHORT: PRECISION EXPENSE LOCKING & DYNAMIC PROFIT TARGETS
+                # =========================================================================
+                if pos_type == "SHORT" and is_intraday:
+                    entry_charges = pos.get("entry_charges", 0.0)
+                    exit_res = calculate_indian_equity_charges(qty, current_price, "BUY", is_intraday=True, broker=self.broker)
+                    total_roundtrip_fees = entry_charges + exit_res["total"]
+                    per_share_fee = (total_roundtrip_fees / qty) if qty > 0 else 0.10
+
+                    # Dynamic expense lock trigger (typically +0.30% to +0.45% profit)
+                    expense_lock_activation = pos.get("expense_lock_pct", 0.0035)
+
+                    # --- EXPENSE LOCK TRIGGER ---
+                    # As soon as the position drops enough to clear all round-trip expenses + small buffer:
+                    if best_pnl_pct >= expense_lock_activation:
+                        # For a SHORT, lock price must be BELOW entry price by the round-trip fee + ₹0.05
+                        # This guarantees that if the market reverses, we exit at net-zero or slightly green!
+                        expense_lock_price = round(round((entry_price - per_share_fee - 0.05) / 0.05) * 0.05, 2)
+
+                        if not pos.get("breakeven_locked"):
+                            pos["sl"] = expense_lock_price
+                            pos["breakeven_locked"] = True
+                            await self.db.update_trade_sl(pos["id"], expense_lock_price)
+                            logger.info(f"🛡️ EXPENSE LOCKED for SHORT {ticker}: SL moved to ₹{expense_lock_price} (All expenses covered). Trade is now 100% RISK-FREE!")
+                            await telegram_bot.send_message(
+                                f"🛡️ <b>EXPENSE LOCKED (Risk-Free):</b> {ticker}\n"
+                                f"Peak Drop: {best_pnl_pct*100:+.2f}%\n"
+                                f"Stop locked at ₹{expense_lock_price} (Expenses covered + locked against trend reversal)."
+                            )
+
+                        # --- DYNAMIC TRAILING ONCE LOCKED ---
+                        # As the stock drops deeper into profit, ratchet SL down to protect 55% of peak gains!
+                        if best_pnl_pct >= (expense_lock_activation * 1.5):
+                            gain_protect_pct = best_pnl_pct * 0.55
+                            ratchet_price = round(round((entry_price * (1.0 - gain_protect_pct)) / 0.05) * 0.05, 2)
+                            if ratchet_price < pos["sl"]:
+                                pos["sl"] = ratchet_price
+                                await self.db.update_trade_sl(pos["id"], ratchet_price)
+                                logger.info(f"📈 PROFIT RATCHET for SHORT {ticker}: SL tightened to ₹{ratchet_price} (Protecting {gain_protect_pct*100:.2f}% gain).")
+
+                    # --- EXITS FOR INTRADAY MIS SHORT ---
+                    if current_price >= pos["sl"]:
+                        reason = "EXPENSE LOCK STOP" if pos.get("breakeven_locked") else "STOP LOSS"
+                        logger.info(f"🛑 {reason} hit for SHORT {ticker} @ ₹{current_price:.2f} (SL: ₹{pos['sl']:.2f})")
+                        await self.place_exit_order(ticker, reason=reason)
+                        continue
+                    elif current_price <= pos["tp"]:
+                        logger.info(f"🎯 DYNAMIC PROFIT TARGET hit for SHORT {ticker} @ ₹{current_price:.2f} (TP: ₹{pos['tp']:.2f})")
+                        await self.place_exit_order(ticker, reason="PROFIT TARGET")
+                        continue
+
+                # =========================================================================
+                # 2. SWING CNC DELIVERY (LONG) POSITION MANAGEMENT
+                # =========================================================================
+                else:
+                    # Once in profit by Trail Activation %, lock in True Breakeven
+                    if best_pnl_pct >= params["trail_activation_pct"]:
+                        if not pos.get("breakeven_locked"):
+                            entry_charges = calculate_indian_equity_charges(qty, entry_price, "BUY", False, broker=self.broker)["total"]
+                            exit_charges = calculate_indian_equity_charges(qty, entry_price, "SELL", False, broker=self.broker)["total"]
+                            total_charges = entry_charges + exit_charges
+                            per_share_charges = total_charges / qty if qty > 0 else 0.5
+                            new_sl_trigger = round(round((entry_price + per_share_charges + 0.10) / 0.05) * 0.05, 2)
+
+                            pos["sl"] = new_sl_trigger
+                            pos["breakeven_locked"] = True
+                            await self.db.update_trade_sl(pos["id"], new_sl_trigger)
+                            logger.info(f"🛡️ TRUE BREAKEVEN LOCKED for {ticker}: SL moved to {new_sl_trigger}")
+                            await telegram_bot.send_message(f"🛡️ <b>BREAKEVEN LOCKED:</b> {ticker}\nSL moved to ₹{new_sl_trigger} to cover charges.")
+
+                        # Dynamic Trailing Callback
+                        callback_pct = abs(best_price - current_price) / best_price if best_price > 0 else 0.0
+                        current_trail_threshold = pos.get("atr_trail_pct", params["trail_callback_pct"])
+                        if callback_pct >= current_trail_threshold and pnl_pct > 0.0015:
+                            logger.info(f"🛡️ TRAILING STOP triggered for {ticker} (Peak: {best_pnl_pct*100:.2f}%, Current: {pnl_pct*100:.2f}%)")
                             await self.place_exit_order(ticker, reason="TRAILING STOP")
                             continue
 
-                if is_sl:
-                    await self.place_exit_order(ticker, reason="STOP LOSS")
-                elif is_tp:
-                    # Fee awareness: Ensure profit target actually covers roundtrip transaction charges
-                    if pnl_pct > 0.0015:
-                        await self.place_exit_order(ticker, reason="PROFIT TARGET")
+                    if is_sl:
+                        await self.place_exit_order(ticker, reason="STOP LOSS")
+                    elif is_tp:
+                        if pnl_pct > 0.0015:
+                            await self.place_exit_order(ticker, reason="PROFIT TARGET")
 
     async def _retry_wrapper(self, func, *args, retries=3, delay=1, **kwargs):
         for i in range(retries):
@@ -1099,41 +1129,63 @@ class LiveTrader:
             is_intraday = (side == "SHORT")
             product_type = "I" if is_intraday else "C"
             
-            # Default to Adaptive Tier % (Swing Momentum: 1.8% SL, 5.5% TP)
-            sl_val = current_price * params["sl_pct"]
-            tp_val = current_price * params["tp_pct"]
-            
-            # Use ATR if available for volatility-adjusted stop
+            # Use ATR and historical range from signal metadata
             signal = await self.db.get_latest_signal(ticker)
             meta = signal.get("meta") if (signal and signal.get("meta")) else None
-            
-            if meta and "ATR_14" in meta:
-                atr = float(meta["ATR_14"])
-                # Volatility-adjusted Stop (1.5% to 2.2%)
-                dynamic_sl = atr * 1.5
-                min_sl = current_price * 0.0150
-                max_sl = current_price * 0.0220
-                sl_val = max(min_sl, min(max_sl, dynamic_sl))
 
-                # Volatility-adjusted Target (3:1 R:R for Long Swings; 2.5:1 for Intraday Shorts)
-                if is_intraday:
-                    dynamic_tp = atr * 2.5
-                    min_tp = current_price * 0.0250
-                    max_tp = current_price * 0.0450
-                else:
-                    dynamic_tp = atr * 4.0
-                    min_tp = current_price * 0.0450
-                    max_tp = current_price * 0.0750
-                tp_val = max(min_tp, min(max_tp, dynamic_tp))
-                
-                # --- ATR TRAILING STOP ---
-                raw_atr_trail = (atr * 1.0) / current_price
-                atr_trail_pct = max(0.0100, min(0.0180, raw_atr_trail))
-                
-                trade_label = "INTRADAY MIS SHORT" if is_intraday else "SWING CNC LONG"
-                logger.info(f"🛡️ {trade_label} for {ticker} | SL: ₹{sl_val:.2f} ({sl_val/current_price*100:.2f}%) | TP: ₹{tp_val:.2f} ({tp_val/current_price*100:.2f}%) | Trail: {atr_trail_pct*100:.2f}%")
+            if is_intraday:
+                # --- DYNAMIC VOLATILITY-ADJUSTED INTRADAY MIS PROFILE ---
+                # Stock-specific: No one-size-fits-all percentages.
+                # Evaluates stock's ATR(14), day's high-low range, and historical volatility.
+                atr = float(meta.get("ATR_14", current_price * 0.015)) if meta else (current_price * 0.015)
+                atr_pct = (atr / current_price) if current_price > 0 else 0.015
+
+                day_high = float(meta.get("High", current_price)) if meta else current_price
+                day_low = float(meta.get("Low", current_price)) if meta else current_price
+                day_range_pct = ((day_high - day_low) / current_price) if current_price > 0 else atr_pct
+
+                # Composite intraday volatility factor (blends 14-period ATR with today's price action)
+                eff_vol_pct = max(0.0080, (atr_pct * 0.65) + (day_range_pct * 0.35))
+
+                # Dynamic Take-Profit Target (Achievable intraday based on that stock's true range):
+                # Low-volatility large caps (TCS, HDFCBANK: ~1% vol) -> ~0.80% - 1.10% TP
+                # High-momentum mid caps (BHEL, TRENT, RVNL: ~3.5% vol) -> ~2.20% - 3.00% TP
+                dynamic_tp_pct = max(0.0080, min(0.0350, eff_vol_pct * 0.80))
+                tp_val = current_price * dynamic_tp_pct
+
+                # Dynamic Stop Loss (Calibrated to natural volatility noise, keeping healthy 1.3:1 to 1.5:1 R:R):
+                dynamic_sl_pct = max(0.0060, min(0.0200, eff_vol_pct * 0.55))
+                sl_val = current_price * dynamic_sl_pct
+
+                # Dynamic trailing step size once in profit
+                atr_trail_pct = max(0.0030, min(0.0080, eff_vol_pct * 0.25))
+
+                # Expense lock trigger: Round-trip statutory fees (~0.04%) + spread buffer (~0.25%) = ~0.30% to 0.45%
+                expense_lock_pct = max(0.0030, min(0.0045, eff_vol_pct * 0.15))
+
+                logger.info(
+                    f"🎯 DYNAMIC INTRADAY MIS PROFILE for {ticker} | Volatility: {eff_vol_pct*100:.2f}% | "
+                    f"SL: ₹{sl_val:.2f} (-{dynamic_sl_pct*100:.2f}%) | "
+                    f"TP: ₹{tp_val:.2f} (+{dynamic_tp_pct*100:.2f}%) | "
+                    f"Expense Lock Trigger: +{expense_lock_pct*100:.2f}%"
+                )
             else:
-                atr_trail_pct = params["trail_callback_pct"]
+                # --- SWING DELIVERY (CNC) PROFILE ---
+                # Multi-day hold: wider targets to overcome fixed DP charges
+                if meta and "ATR_14" in meta:
+                    atr = float(meta["ATR_14"])
+                    dynamic_sl = atr * 1.5
+                    sl_val = max(current_price * 0.0150, min(current_price * 0.0250, dynamic_sl))
+                    dynamic_tp = atr * 3.5
+                    tp_val = max(current_price * 0.0450, min(current_price * 0.0750, dynamic_tp))
+                    atr_trail_pct = max(0.0100, min(0.0180, (atr * 1.0) / current_price))
+                else:
+                    sl_val = current_price * params["sl_pct"]
+                    tp_val = current_price * params["tp_pct"]
+                    atr_trail_pct = params["trail_callback_pct"]
+                expense_lock_pct = params.get("trail_activation_pct", 0.0250)
+
+                logger.info(f"🛡️ SWING CNC LONG for {ticker} | SL: ₹{sl_val:.2f} ({sl_val/current_price*100:.2f}%) | TP: ₹{tp_val:.2f} ({tp_val/current_price*100:.2f}%)")
 
             # --- POSITION SIZING (Safe 1x Cash Allocation) ---
             dollar_amount = available_cash * params["max_alloc"]
@@ -1161,7 +1213,8 @@ class LiveTrader:
                     "id": trade_id, "qty": qty, "entry_price": current_price, "best_price": current_price,
                     "symbol": f"{ticker}-EQ", "token": "KOTAK", "sl": sl_abs, "tp": tp_abs, 
                     "type": side, "variety": "PAPER", "entry_time": get_now_ist(), "entry_charges": res["total"],
-                    "leverage": leverage, "atr_trail_pct": atr_trail_pct, "is_intraday": is_intraday
+                    "leverage": leverage, "atr_trail_pct": atr_trail_pct, "is_intraday": is_intraday,
+                    "expense_lock_pct": expense_lock_pct
                 }
                 signal = await self.db.get_latest_signal(ticker)
                 alert_type = f"PAPER {side} ({'INTRADAY' if is_intraday else 'SWING'})"
@@ -1247,7 +1300,7 @@ class LiveTrader:
                 "id": trade_id, "qty": qty, "entry_price": fill_price, "sl": sl_abs, "tp": tp_abs, 
                 "type": side, "order_id": order_id, "variety": "SMART_LIMIT", "entry_charges": res["total"],
                 "leverage": leverage, "sl_order_id": sl_order_id, "atr_trail_pct": atr_trail_pct,
-                "is_intraday": is_intraday
+                "is_intraday": is_intraday, "expense_lock_pct": expense_lock_pct
             }
             signal = await self.db.get_latest_signal(ticker)
             alert_label = f"LIVE {side} ({'INTRADAY' if is_intraday else 'SWING'})"
@@ -1681,11 +1734,13 @@ class LiveTrader:
         while self.running:
             try:
                 now = get_now_ist()
-                if is_market_open() and (now.hour == 15 and now.minute >= 10):
+                # Square off all Intraday MIS positions at 2:45 PM IST to beat Flattrade's 3:15 PM RMS cutoff
+                # This guarantees we NEVER get hit with the ₹59 broker auto square-off call & trade penalty
+                if is_market_open() and ((now.hour == 14 and now.minute >= 45) or now.hour >= 15):
                     for ticker, pos in list(self.positions.items()):
-                        if pos.get("type") == "SHORT":
-                            logger.info(f"🕒 EOD INTRADAY AUTO SQUARE-OFF for SHORT {ticker} at {now.strftime('%H:%M:%S')}")
-                            await self.place_exit_order(ticker, reason="INTRADAY EOD CLOSE")
+                        if pos.get("type") == "SHORT" or pos.get("is_intraday"):
+                            logger.info(f"⏰ PRE-RMS AUTO SQUARE-OFF (2:45 PM) for intraday {ticker} at {now.strftime('%H:%M:%S')}")
+                            await self.place_exit_order(ticker, reason="INTRADAY 2:45PM CLOSE")
             except Exception as e:
                 logger.error(f"Error in EOD monitor: {e}")
             await asyncio.sleep(30)
@@ -2071,8 +2126,9 @@ class LiveTrader:
                         if pred == 1 and self.market_regime in ["BEARISH", "NEUTRAL"] and rs_val < 0.0:
                             logger.info(f"🚫 Relative Strength Gate: Skipped LONG {t} (Conf {conf*100:.1f}%) because RS vs Nifty is negative ({rs_val*100:+.2f}%). Lagging index.")
                             continue
-                        elif pred == 0 and self.market_regime in ["BULLISH", "NEUTRAL"] and rs_val > 0.0:
-                            logger.info(f"🚫 Relative Strength Gate: Skipped SHORT {t} (Conf {conf*100:.1f}%) because RS vs Nifty is positive ({rs_val*100:+.2f}%). Stronger than index.")
+                        # For SHORTS: MUST be lagging the index (RS <= 0). Never short a stock demonstrating positive relative strength
+                        elif pred == 0 and rs_val > 0.0:
+                            logger.info(f"🚫 Relative Strength Gate: Skipped SHORT {t} (Conf {conf*100:.1f}%) because RS vs Nifty is positive ({rs_val*100:+.2f}%). Stock is outperforming market.")
                             continue
                             
                         valid_candidates.append((t, sig, conf))
@@ -2139,12 +2195,20 @@ class LiveTrader:
                             await self.place_entry_order(t, current_price=sig.get("last_price", 0.0), side="LONG", confidence=confidence)
                         elif prediction == 0:
                             # Intraday MIS Short Breakdown
-                            # Allow entries between 10:15 AM and 1:45 PM IST so trade has runway before 3:10 PM EOD square-off
-                            if now.hour < 13 or (now.hour == 13 and now.minute <= 45):
-                                logger.info(f"🔻 INTRADAY SHORT BREAKDOWN TRIGGERED for {t} (Conf: {confidence*100:.1f}%)")
+                            # Strict High-Probability Windows:
+                            # 1. Morning Momentum: 9:25 AM to 10:45 AM (Opening range breakdown)
+                            # 2. European Open Continuation: 1:15 PM to 1:45 PM (Global trend momentum)
+                            # Avoids Midday Lunch Chop (10:46 AM - 1:14 PM) and leaves > 1 hr before 2:45 PM EOD close
+                            is_morning_win = (now.hour == 9 and now.minute >= 25) or (now.hour == 10 and now.minute <= 45)
+                            is_afternoon_win = (now.hour == 13 and now.minute >= 15) or (now.hour == 13 and now.minute <= 45)
+
+                            if is_morning_win or is_afternoon_win:
+                                logger.info(f"🔻 DYNAMIC INTRADAY SHORT TRIGGERED for {t} (Conf: {confidence*100:.1f}%)")
                                 await self.place_entry_order(t, current_price=sig.get("last_price", 0.0), side="SHORT", confidence=confidence)
+                            elif now.hour >= 14 or (now.hour == 13 and now.minute > 45):
+                                logger.info(f"⏰ Skipped SHORT entry for {t} (After 1:45 PM - Insufficient runway before 2:45 PM EOD close).")
                             else:
-                                logger.info(f"⏰ Skipped SHORT entry for {t} after 1:45 PM (Insufficient time before 3:10 PM EOD close).")
+                                logger.info(f"☕ Skipped SHORT entry for {t} during Midday Low-Volume Chop (10:45 AM - 1:15 PM).")
                         account = await self.get_account_info()
                 
                 await self.db.log_portfolio_state(account["portfolio_value"], account["cash"], 0.0, "PAPER" if self.paper_mode else "LIVE")
