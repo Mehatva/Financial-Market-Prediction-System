@@ -17,6 +17,59 @@ def compute_rsi(data: pd.Series, window: int = 14) -> pd.Series:
     rs = roll_up / roll_down
     return 100.0 - (100.0 / (1.0 + rs))
 
+def compute_adx(df: pd.DataFrame, window: int = 14) -> pd.Series:
+    """
+    Computes Average Directional Index (ADX) over a specified rolling window.
+    ADX < 20 indicates rangebound / choppy markets.
+    """
+    high = df['High']
+    low = df['Low']
+    close = df['Close']
+
+    up_move = high.diff()
+    down_move = -low.diff()
+
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+    tr1 = high - low
+    tr2 = (high - close.shift(1)).abs()
+    tr3 = (low - close.shift(1)).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+    atr = tr.ewm(alpha=1.0/window, adjust=False).mean()
+    plus_di = 100.0 * (pd.Series(plus_dm, index=df.index).ewm(alpha=1.0/window, adjust=False).mean() / (atr + 1e-9))
+    minus_di = 100.0 * (pd.Series(minus_dm, index=df.index).ewm(alpha=1.0/window, adjust=False).mean() / (atr + 1e-9))
+
+    dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-9)
+    adx = dx.ewm(alpha=1.0/window, adjust=False).mean()
+    return adx
+
+def compute_choppiness_index(df: pd.DataFrame, window: int = 14) -> pd.Series:
+    """
+    Computes Choppiness Index (CHOP) over a specified rolling window.
+    CHOP > 55 indicates high consolidation / sideways whipsaw zone.
+    """
+    high = df['High']
+    low = df['Low']
+    close = df['Close']
+
+    tr1 = high - low
+    tr2 = (high - close.shift(1)).abs()
+    tr3 = (low - close.shift(1)).abs()
+    tr1_true = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+    sum_atr = tr1_true.rolling(window=window).sum()
+    max_high = high.rolling(window=window).max()
+    min_low = low.rolling(window=window).min()
+
+    range_hl = max_high - min_low + 1e-9
+    ratio = sum_atr / range_hl
+    ratio = np.maximum(ratio, 1e-9)
+    chop = 100.0 * (np.log10(ratio) / np.log10(window))
+    return chop
+
+
 def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
                  move_threshold: float = 0.005, timeframe: str = "daily",
                  is_live: bool = False, market_data: dict = None) -> pd.DataFrame:
@@ -39,7 +92,9 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     # Daily:  SMA_50  = 50 days     | Hourly: ~350 hourly bars
     # We use a sensible scale factor: 1 trading day ≈ 7 hourly bars (6.5h rounded)
     # For 15m data in Indian markets: 6 hours 15 mins = 25 bars per day.
-    if timeframe == "15m":
+    if timeframe == "5m":
+        W = 12
+    elif timeframe == "15m":
         W = 25
     elif timeframe == "hourly":
         W = 7
@@ -82,6 +137,8 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     low_close = np.abs(data['Low'] - data['Close'].shift())
     tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
     data['ATR_14'] = tr.rolling(window=14 * W).mean()
+    data['ADX_14'] = compute_adx(data, window=14 * W)
+    data['CHOP_14'] = compute_choppiness_index(data, window=14 * W)
 
     # 3. Institutional Alpha Features (Volume & Order Flow Proxy)
     # a. Intraday VWAP (Volume Weighted Average Price) - Resets daily
@@ -188,18 +245,25 @@ def add_features(df: pd.DataFrame, current_sentiment: float = 0.0,
     data.loc[data['Vol_Percentile'] < 0.25, 'Market_Regime'] = 0 # Low Vol
     data.loc[data['Vol_Percentile'] > 0.75, 'Market_Regime'] = 2 # High Vol
 
-    # ── TRIPLE BARRIER TARGET VARIABLE ───────────────────────────────────────
-    # Instead of noisy next-bar returns, we predict if a profit target is hit 
-    # before a stop loss within a specific time horizon.
-    profit_target = 0.015  # 1.5%
-    stop_loss = 0.010      # 1.0%
-    
-    if timeframe == "15m":
-        horizon = 75 # 3 days (25 bars/day)
-    elif timeframe == "hourly":
-        horizon = 24 # 3.4 days (7 bars/day)
+    # ── TRIPLE BARRIER TARGET VARIABLE (SWING MOMENTUM) ──────────────────────
+    # Train the models to specifically detect multi-day momentum breakouts 
+    # where price reaches +4.5% to +5.0% before hitting a -1.8% to -2.0% stop.
+    if timeframe == "hourly":
+        profit_target = 0.045  # 4.5% Swing Target
+        stop_loss = 0.018      # 1.8% Swing Stop Loss (2.5:1 R:R)
+        horizon = 35           # ~5 trading days (7 bars/day)
+    elif timeframe == "daily":
+        profit_target = 0.050  # 5.0% Swing Target
+        stop_loss = 0.020      # 2.0% Swing Stop Loss
+        horizon = 7            # 7 trading days
+    elif timeframe == "5m":
+        profit_target = 0.008  # 0.8% Micro-scalp Target
+        stop_loss = 0.006      # 0.6% Micro-scalp Stop Loss
+        horizon = 36           # ~3 hours (12 bars/hr)
     else:
-        horizon = 5  # 5 days
+        profit_target = 0.015  # 1.5%
+        stop_loss = 0.010      # 1.0%
+        horizon = 75           # 3 days (25 bars/day)
     
     # Store future high/low returns
     future_high_returns = pd.DataFrame({i: (data['High'].shift(-i) - data['Close']) / data['Close'] for i in range(1, horizon+1)})

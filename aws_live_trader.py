@@ -231,14 +231,14 @@ class LiveTrader:
         - Leverage: 1 (Cash only: zero overnight margin call risk, zero financing interest)
         - Max Allocation: 0.92 (Concentrated Sniper deployment into top breakout setup)
         - Reward-to-Risk: 3:1 Asymmetric (+5.50% Target vs -1.80% Stop Loss)
-        - Trailing Stop: Lock True Breakeven once in profit by +2.50%, with 1.20% callback trail
+        - Trailing Stop: Lock True Breakeven once in profit by +1.80%, with 1.20% callback trail
         """
         return {
             "leverage": 1,                   # 1x Cash Delivery (Zero borrowed margin)
             "max_alloc": 0.92,               # Deploy ~92% into top high-conviction setup
             "tp_pct": 0.0550,                # +5.50% Take Profit
             "sl_pct": 0.0180,                # -1.80% Stop Loss (3:1 R:R)
-            "trail_activation_pct": 0.0250,  # Lock breakeven at +2.50% gain
+            "trail_activation_pct": 0.0180,  # Lock breakeven (covering full DP + STT fees) at +1.80% gain
             "trail_callback_pct": 0.0120     # 1.20% trailing stop callback
         }
 
@@ -344,6 +344,41 @@ class LiveTrader:
         """Portfolio state is logged to DB every loop, so this is now redundant but kept for API compatibility."""
         pass
 
+    def _build_position_dict(self, t: dict, existing: dict = None) -> dict:
+        """Builds/updates an open position dict while preserving dynamic intraday/ratchet flags."""
+        existing = existing or {}
+        entry_price = float(t['entry_price'])
+        sl = float(t['stop_loss']) if t.get('stop_loss') else None
+        tp = float(t['take_profit']) if t.get('take_profit') else None
+        is_intraday = existing.get("is_intraday", t['type'] == "SHORT")
+        inferred_locked = (
+            sl is not None and (
+                (t['type'] == "SHORT" and sl < entry_price) or
+                (t['type'] == "LONG" and sl > entry_price)
+            )
+        )
+        pos = {
+            "id": t['id'],
+            "qty": int(t['qty']),
+            "entry_price": entry_price,
+            "type": t['type'],
+            "sl": sl,
+            "tp": tp,
+            "entry_time": t['entry_time'],
+            "entry_charges": float(t['entry_charges']) if t.get('entry_charges') else 0.0,
+            "best_price": float(t['best_price']) if t.get('best_price') is not None else entry_price,
+            "leverage": int(t['leverage']) if t.get('leverage') else 3,
+            "sl_order_id": t.get('sl_order_id'),
+            "is_intraday": is_intraday,
+            "breakeven_locked": existing.get("breakeven_locked", inferred_locked),
+            "expense_lock_pct": existing.get("expense_lock_pct", 0.0045 if is_intraday else 0.0180),
+            "atr_trail_pct": existing.get("atr_trail_pct", 0.0050 if is_intraday else 0.0120),
+            "variety": existing.get("variety", "SMART_LIMIT"),
+        }
+        if "ltp" in existing:
+            pos["ltp"] = existing["ltp"]
+        return pos
+
     async def _load_states_from_db(self):
         try:
             # Load Ticker Tokens from DB (Manual Override)
@@ -388,19 +423,7 @@ class LiveTrader:
                 sym = t['symbol']
                 if sym in self.positions:
                     logger.warning(f"⚠️ Multiple active {portfolio_type} positions found for {sym}! Using latest.")
-                self.positions[sym] = {
-                    "id": t['id'],
-                    "qty": t['qty'],
-                    "entry_price": t['entry_price'],
-                    "type": t['type'],
-                    "sl": t['stop_loss'],
-                    "tp": t['take_profit'],
-                    "entry_time": t['entry_time'],
-                    "entry_charges": t.get('entry_charges', 0),
-                    "best_price": t['best_price'] if t.get('best_price') is not None else t['entry_price'],
-                    "leverage": t.get('leverage', 3),
-                    "sl_order_id": t.get('sl_order_id')
-                }
+                self.positions[sym] = self._build_position_dict(t)
             
             shadow_bal = await self.db.get_true_balance("SHADOW")
             if shadow_bal is not None:
@@ -627,6 +650,28 @@ class LiveTrader:
             elif pnl_pct <= -params["sl_pct"]:
                 await self._execute_shadow_sell(ticker, current_price, reason="STOP LOSS")
 
+    async def _modify_exchange_sl(self, ticker: str, new_sl_trigger: float):
+        """Modifies an existing exchange-side Flattrade stop-loss order when trailing/locking profit."""
+        pos = self.positions.get(ticker)
+        sl_order_id = pos.get("sl_order_id") if pos else None
+        if self.paper_mode or self.broker != "FLATTRADE" or not sl_order_id or not self.client:
+            return
+        try:
+            rounded_sl = round(round(new_sl_trigger / 0.05) * 0.05, 2)
+            resp = await self._retry_wrapper(
+                self.client.modify_order,
+                orderno=str(sl_order_id),
+                exchange="NSE",
+                tradingsymbol=f"{ticker}-EQ",
+                newquantity=pos["qty"],
+                newprice_type="SL-MKT",
+                newprice=0.0,
+                newtrigger_price=str(rounded_sl)
+            )
+            logger.info(f"🔄 Exchange SL order {sl_order_id} modified for {ticker} -> ₹{rounded_sl:.2f} | Resp: {resp}")
+        except Exception as e:
+            logger.warning(f"Failed to modify exchange SL order {sl_order_id} for {ticker}: {e}")
+
     async def _update_managed_positions(self, prices: dict = None, signals: dict = None):
         exchange_orders = {}
         if not self.paper_mode:
@@ -706,12 +751,15 @@ class LiveTrader:
                 conf = sig.get("confidence", 0.0)
                 pred = sig.get("prediction")
                 
-                # In Swing Delivery Trading, we let positions breathe through normal candle consolidations.
-                # Only exit early on a true high-conviction signal reversal (>= 88% confidence).
-                if (pos_type == "LONG" and pred == 0 and conf >= 0.88) or \
-                   (pos_type == "SHORT" and pred == 1 and conf >= 0.88):
-                    pnl_raw = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
-                    logger.info(f"🔄 HIGH CONVICTION SIGNAL REVERSAL triggered for {ticker} (Conf: {conf*100:.1f}%, PnL: {pnl_raw*100:.2f}%)")
+                # In Swing Delivery Trading, avoid dumping LONG CNC inside the ~0.50% DP+STT fee-bleed zone
+                # unless reversal conviction is overwhelming (>= 90% and outside [-1.0%, +1.5%]).
+                pnl_raw = (current_price - entry_price) / entry_price if pos_type == "LONG" else (entry_price - current_price) / entry_price
+                if pos_type == "LONG" and pred == 0 and conf >= 0.90 and (pnl_raw >= 0.015 or pnl_raw <= -0.010):
+                    logger.info(f"🔄 HIGH CONVICTION SIGNAL REVERSAL triggered for LONG {ticker} (Conf: {conf*100:.1f}%, PnL: {pnl_raw*100:.2f}%)")
+                    await self.place_exit_order(ticker, reason="SIGNAL FLIP")
+                    continue
+                elif pos_type == "SHORT" and pred == 1 and conf >= 0.88:
+                    logger.info(f"🔄 HIGH CONVICTION SIGNAL REVERSAL triggered for SHORT {ticker} (Conf: {conf*100:.1f}%, PnL: {pnl_raw*100:.2f}%)")
                     await self.place_exit_order(ticker, reason="SIGNAL FLIP")
                     continue
             
@@ -772,6 +820,7 @@ class LiveTrader:
                             pos["sl"] = expense_lock_price
                             pos["breakeven_locked"] = True
                             await self.db.update_trade_sl(pos["id"], expense_lock_price)
+                            await self._modify_exchange_sl(ticker, expense_lock_price)
                             logger.info(f"🛡️ EXPENSE LOCKED for SHORT {ticker}: SL moved to ₹{expense_lock_price} (All expenses covered). Trade is now 100% RISK-FREE!")
                             await telegram_bot.send_message(
                                 f"🛡️ <b>EXPENSE LOCKED (Risk-Free):</b> {ticker}\n"
@@ -779,15 +828,17 @@ class LiveTrader:
                                 f"Stop locked at ₹{expense_lock_price} (Expenses covered + locked against trend reversal)."
                             )
 
-                        # --- DYNAMIC TRAILING ONCE LOCKED ---
-                        # As the stock drops deeper into profit, ratchet SL down to protect 55% of peak gains!
+                        # --- TWO-TIER DYNAMIC PROFIT RATCHET ---
+                        # Protects 55% of peak gains at 1.5x lock, and tightens to 70% at 2.5x lock.
                         if best_pnl_pct >= (expense_lock_activation * 1.5):
-                            gain_protect_pct = best_pnl_pct * 0.55
+                            ratchet_ratio = 0.70 if best_pnl_pct >= (expense_lock_activation * 2.5) else 0.55
+                            gain_protect_pct = best_pnl_pct * ratchet_ratio
                             ratchet_price = round(round((entry_price * (1.0 - gain_protect_pct)) / 0.05) * 0.05, 2)
                             if ratchet_price < pos["sl"]:
                                 pos["sl"] = ratchet_price
                                 await self.db.update_trade_sl(pos["id"], ratchet_price)
-                                logger.info(f"📈 PROFIT RATCHET for SHORT {ticker}: SL tightened to ₹{ratchet_price} (Protecting {gain_protect_pct*100:.2f}% gain).")
+                                await self._modify_exchange_sl(ticker, ratchet_price)
+                                logger.info(f"📈 PROFIT RATCHET ({int(ratchet_ratio*100)}%) for SHORT {ticker}: SL tightened to ₹{ratchet_price} (Protecting {gain_protect_pct*100:.2f}% gain).")
 
                     # --- EXITS FOR INTRADAY MIS SHORT ---
                     if current_price >= pos["sl"]:
@@ -816,8 +867,18 @@ class LiveTrader:
                             pos["sl"] = new_sl_trigger
                             pos["breakeven_locked"] = True
                             await self.db.update_trade_sl(pos["id"], new_sl_trigger)
+                            await self._modify_exchange_sl(ticker, new_sl_trigger)
                             logger.info(f"🛡️ TRUE BREAKEVEN LOCKED for {ticker}: SL moved to {new_sl_trigger}")
                             await telegram_bot.send_message(f"🛡️ <b>BREAKEVEN LOCKED:</b> {ticker}\nSL moved to ₹{new_sl_trigger} to cover charges.")
+
+                        # Profit Ratchet: Protect 55% of peak gain once >= 1.4x trail activation
+                        if best_pnl_pct >= (params["trail_activation_pct"] * 1.4):
+                            ratchet_price = round(round((entry_price * (1.0 + best_pnl_pct * 0.55)) / 0.05) * 0.05, 2)
+                            if pos.get("sl") is None or ratchet_price > pos["sl"]:
+                                pos["sl"] = ratchet_price
+                                await self.db.update_trade_sl(pos["id"], ratchet_price)
+                                await self._modify_exchange_sl(ticker, ratchet_price)
+                                logger.info(f"📈 PROFIT RATCHET (55%) for LONG {ticker}: SL tightened to ₹{ratchet_price}")
 
                         # Dynamic Trailing Callback
                         callback_pct = abs(best_price - current_price) / best_price if best_price > 0 else 0.0
@@ -933,9 +994,41 @@ class LiveTrader:
                 cash = float(data.get('cash', 0) or 0)
             else:
                 cash = float(data.get('Net', 0) or 0)
+
+            holdings_map = {}
+            unsettled_sell_credit = 0.0
+            if self.broker == "FLATTRADE" and self.client:
+                try:
+                    holdings_res = await asyncio.to_thread(self.client.get_holdings)
+                    if isinstance(holdings_res, list):
+                        for h in holdings_res:
+                            sym = None
+                            for exch_item in h.get('exch_tsym', []):
+                                raw_sym = exch_item.get('tsym', '').replace('-EQ', '')
+                                if exch_item.get('exch') == 'NSE':
+                                    sym = raw_sym
+                                    break
+                                elif not sym:
+                                    sym = raw_sym
+                            if not sym:
+                                continue
+                            hold_qty = int(float(h.get('holdqty', 0) or 0))
+                            btst_qty = int(float(h.get('btstqty', 0) or 0))
+                            used_qty = int(float(h.get('usedqty', 0) or 0))
+                            active_h_qty = max(0, hold_qty + btst_qty - used_qty)
+                            if active_h_qty > 0:
+                                holdings_map[sym] = active_h_qty
+                            sell_amt = float(h.get('sell_amt', 0) or 0)
+                            if used_qty > 0 and sell_amt > 0 and sym not in self.positions:
+                                est_sell_fee = calculate_indian_equity_charges(
+                                    used_qty, sell_amt / used_qty, side="SELL", is_intraday=False, broker=self.broker
+                                )["total"]
+                                unsettled_sell_credit += max(0.0, sell_amt - est_sell_fee)
+                except Exception as he:
+                    logger.debug(f"Could not fetch Flattrade holdings for equity calc: {he}")
             
             # Robust mathematical equity calculation (identical to Paper and Shadow logic)
-            equity = cash
+            equity = cash + unsettled_sell_credit
             for ticker, pos in self.positions.items():
                 ltp = (prices or {}).get(ticker) or await self.get_live_price(ticker)
                 if ltp <= 0: ltp = pos['entry_price']
@@ -946,9 +1039,12 @@ class LiveTrader:
                 margin_blocked = entry_val / pos_leverage
                 
                 if pos.get('type', 'LONG') == 'LONG':
-                    net_val = get_net_proceeds(qty, ltp, side="SELL", is_intraday=True, broker=self.broker)
+                    net_val = get_net_proceeds(qty, ltp, side="SELL", is_intraday=False, broker=self.broker)
                     if self.broker == "FLATTRADE":
-                        equity += (net_val - entry_val)
+                        if ticker in holdings_map or cash < entry_val:
+                            equity += net_val
+                        else:
+                            equity += (net_val - entry_val)
                     else:
                         equity += (net_val - (entry_val - margin_blocked))
                 else:
@@ -980,6 +1076,24 @@ class LiveTrader:
                 if res and isinstance(res, dict) and "lp" in res:
                     price = float(res.get('lp', 0.0))
                     if price > 0: return price
+                # Auto-heal stale token via searchscrip once before falling back
+                try:
+                    sc = await asyncio.to_thread(self.client.searchscrip, "NSE", f"{ticker}-EQ")
+                    if sc and isinstance(sc, dict) and sc.get("stat") == "Ok":
+                        for val in sc.get("values", []):
+                            if val.get("tsym") == f"{ticker}-EQ" or val.get("symname") == ticker:
+                                new_tok = val.get("token")
+                                if new_tok and str(new_tok) != str(info["token"]):
+                                    info["token"] = str(new_tok)
+                                    await self.db.update_ticker_token(ticker, str(new_tok))
+                                    logger.info(f"🔧 FLATTRADE TOKEN HEALED: {ticker} -> {new_tok}")
+                                    res2 = await asyncio.to_thread(self.client.get_quotes, "NSE", str(new_tok))
+                                    if res2 and isinstance(res2, dict) and "lp" in res2:
+                                        price2 = float(res2.get('lp', 0.0))
+                                        if price2 > 0: return price2
+                                break
+                except Exception as te:
+                    logger.debug(f"Token heal skipped for {ticker}: {te}")
             else:
                 # Kotak NeoAPI live price fetch
                 payload = [{"instrument_token": str(info["token"]), "exchange_segment": "nse_cm"}]
@@ -1147,21 +1261,21 @@ class LiveTrader:
                 # Composite intraday volatility factor (blends 14-period ATR with today's price action)
                 eff_vol_pct = max(0.0080, (atr_pct * 0.65) + (day_range_pct * 0.35))
 
-                # Dynamic Take-Profit Target (Achievable intraday based on that stock's true range):
-                # Low-volatility large caps (TCS, HDFCBANK: ~1% vol) -> ~0.80% - 1.10% TP
-                # High-momentum mid caps (BHEL, TRENT, RVNL: ~3.5% vol) -> ~2.20% - 3.00% TP
-                dynamic_tp_pct = max(0.0080, min(0.0350, eff_vol_pct * 0.80))
+                # Dynamic Take-Profit Target (Achievable intraday with > 2:1 Reward-to-Risk):
+                # Low-volatility large caps (~0.8-1% vol) -> ~1.40% TP
+                # High-momentum mid caps (~3% vol) -> ~3.50% - 4.00% TP
+                dynamic_tp_pct = max(0.0140, min(0.0400, eff_vol_pct * 1.35))
                 tp_val = current_price * dynamic_tp_pct
 
-                # Dynamic Stop Loss (Calibrated to natural volatility noise, keeping healthy 1.3:1 to 1.5:1 R:R):
-                dynamic_sl_pct = max(0.0060, min(0.0200, eff_vol_pct * 0.55))
+                # Dynamic Stop Loss (Calibrated to natural volatility noise):
+                dynamic_sl_pct = max(0.0060, min(0.0160, eff_vol_pct * 0.55))
                 sl_val = current_price * dynamic_sl_pct
 
                 # Dynamic trailing step size once in profit
                 atr_trail_pct = max(0.0030, min(0.0080, eff_vol_pct * 0.25))
 
-                # Expense lock trigger: Round-trip statutory fees (~0.04%) + spread buffer (~0.25%) = ~0.30% to 0.45%
-                expense_lock_pct = max(0.0030, min(0.0045, eff_vol_pct * 0.15))
+                # Expense lock trigger: Avoid premature 1m noise stop-outs while locking risk-free at +0.40% to +0.55%
+                expense_lock_pct = max(0.0040, min(0.0055, eff_vol_pct * 0.25))
 
                 logger.info(
                     f"🎯 DYNAMIC INTRADAY MIS PROFILE for {ticker} | Volatility: {eff_vol_pct*100:.2f}% | "
@@ -1553,10 +1667,11 @@ class LiveTrader:
             stats.update({'net_worth': final_net_worth, 'total_pnl_val': stats.get('total_pnl_val', 0.0), 'unrealized_pnl': daily_return_val - stats.get('total_pnl_val', 0.0), 'total_pnl_perc': (daily_return_val/opening_bal*100) if opening_bal>0 else 0.0})
             
             shadow_stats = await self.db.get_daily_stats("SHADOW")
-            # Log account status
+            # Log account status clearly separated between LIVE and SHADOW
             equity = await self._calculate_shadow_equity()
             buying_power = self.shadow_cash * 3
-            logger.info(f"STATUS: Cash: {self.shadow_cash:.2f} | Buying Power (3x): {buying_power:.2f} | Total Equity: {equity:.2f}")
+            logger.info(f"LIVE STATUS: Cash: ₹{account_info.get('cash', 0):.2f} | Equity: ₹{final_net_worth:.2f}")
+            logger.info(f"SHADOW STATUS: Cash: {self.shadow_cash:.2f} | Buying Power (3x): {buying_power:.2f} | Total Equity: {equity:.2f}")
             
             shadow_opening = await self.db.get_opening_balance("SHADOW") or equity
             s_return = equity - shadow_opening
@@ -1614,19 +1729,7 @@ class LiveTrader:
             for sym, t in db_symbols.items():
                 if sym not in self.positions:
                     logger.warning(f"🔄 MEMORY SYNC: Injecting missing OPEN trade for {sym} from DB.")
-                self.positions[sym] = {
-                    "id": t['id'],
-                    "qty": int(t['qty']),
-                    "entry_price": float(t['entry_price']),
-                    "type": t['type'],
-                    "sl": float(t['stop_loss']) if t.get('stop_loss') else None,
-                    "tp": float(t['take_profit']) if t.get('take_profit') else None,
-                    "entry_time": t['entry_time'],
-                    "entry_charges": float(t['entry_charges']) if t.get('entry_charges') else 0.0,
-                    "best_price": float(t['best_price']) if t.get('best_price') else float(t['entry_price']),
-                    "leverage": int(t['leverage']) if t.get('leverage') else 3,
-                    "sl_order_id": t.get('sl_order_id')
-                }
+                self.positions[sym] = self._build_position_dict(t, existing=self.positions.get(sym))
             
             for sym in list(self.positions.keys()):
                 if sym not in db_symbols:
@@ -1904,11 +2007,15 @@ class LiveTrader:
                 
                 total_today_pnl = daily_realized_pnl + open_unrealized_pnl
                 
-                # 1. Primary Portfolio Drawdown
+                # 1. Primary Portfolio Drawdown (computed strictly from actual P&L, immune to CNC T+1 cash shifts)
                 current_equity = account.get('portfolio_value', 0)
-                primary_drawdown = 0
-                if self.opening_balance and self.opening_balance > 0 and current_equity > 0:
-                    primary_drawdown = (self.opening_balance - current_equity) / self.opening_balance
+                if not self.paper_mode and (self.opening_balance is None or self.opening_balance < 2000.0) and current_equity > 5000.0:
+                    logger.warning(f"🔧 Self-healing corrupted opening_balance ({self.opening_balance}) -> ₹{current_equity:.2f}")
+                    self.opening_balance = float(current_equity)
+                    await self.db.set_state(f"opening_balance_{p_type}", self.opening_balance)
+
+                base_equity = max(self.opening_balance or 0.0, current_equity, 6000.0)
+                primary_drawdown = max(0.0, -total_today_pnl / base_equity)
                 
                 # 2. Shadow Portfolio Drawdown
                 shadow_equity = await self._calculate_shadow_equity()

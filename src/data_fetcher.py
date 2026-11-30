@@ -14,27 +14,8 @@ CACHE_DIR = os.path.join(os.path.dirname(__file__), 'data_cache')
 os.makedirs(CACHE_DIR, exist_ok=True)
 
 def fetch_news_sentiment(ticker: str) -> float:
-    """Fetches recent news for a ticker using yfinance and calculates average sentiment"""
-    logger.info(f"Fetching recent news sentiment for {ticker}...")
-    try:
-        stock = yf.Ticker(ticker)
-        news = stock.news
-        if not news:
-            return 0.0
-            
-        analyzer = SentimentIntensityAnalyzer()
-        compound_scores = []
-        for item in news:
-            title = item.get('title', '')
-            if title:
-                score = analyzer.polarity_scores(title)['compound']
-                compound_scores.append(score)
-        
-        avg_sentiment = sum(compound_scores) / len(compound_scores) if compound_scores else 0.0
-        return avg_sentiment
-    except Exception as e:
-        logger.error(f"Error fetching news sentiment for {ticker}: {e}")
-        return 0.0
+    """Returns neutral baseline sentiment without hitting unstable external news APIs."""
+    return 0.0
 
 def _map_interval(interval: str) -> str:
     """Map yfinance intervals to Angel One SmartAPI intervals."""
@@ -63,39 +44,45 @@ def _parse_period_to_dates(period: str):
     # Format: "year-month-day hours:minutes"
     return from_date.strftime("%Y-%m-%d %H:%M"), now.strftime("%Y-%m-%d %H:%M")
 
+def _get_tv_interval(interval: str):
+    """Maps a timeframe string to a TvDatafeed Interval enum."""
+    from tvDatafeed import Interval
+    interval_map = {
+        "1m": Interval.in_1_minute,
+        "5m": Interval.in_5_minute,
+        "15m": Interval.in_15_minute,
+        "30m": Interval.in_30_minute,
+        "1h": Interval.in_1_hour,
+        "1d": Interval.in_daily
+    }
+    return interval_map.get(interval, Interval.in_1_hour)
+
+def _fetch_tv_series(symbol: str, exchange: str, interval: str, n_bars: int) -> pd.DataFrame:
+    """Fetches OHLCV history from TradingView and normalizes columns and UTC index."""
+    from tvDatafeed import TvDatafeed
+    tv = TvDatafeed()
+    df_tv = tv.get_hist(symbol=symbol, exchange=exchange, interval=_get_tv_interval(interval), n_bars=n_bars)
+    if df_tv is None or df_tv.empty:
+        return pd.DataFrame()
+    df_tv = df_tv.reset_index()
+    df_tv.rename(columns={'datetime': 'Datetime', 'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close', 'volume': 'Volume'}, inplace=True)
+    df_tv['Datetime'] = pd.to_datetime(df_tv['Datetime'], utc=True)
+    df_tv.set_index('Datetime', inplace=True)
+    return df_tv[['Open', 'High', 'Low', 'Close', 'Volume']]
+
 def fetch_stock_data(ticker: str, period: str = "60d", interval: str = "1h", force_yf: bool = False) -> pd.DataFrame:
     """
     Fetches historical stock data.
-    Tries Angel One SmartAPI first, fallbacks to yfinance on failure or if force_yf is True.
+    Tries TradingView first, fallbacks to yfinance on failure.
     """
     # FALLBACK 1: TRADINGVIEW (tvDatafeed)
     tv_ticker = ticker.replace('.NS', '')
     logger.info(f"Fetching data from TradingView for {tv_ticker}...")
     try:
-        from tvDatafeed import TvDatafeed, Interval
-        tv = TvDatafeed()
-        # Map our interval to TvDatafeed intervals
-        interval_map = {
-            "1m": Interval.in_1_minute,
-            "5m": Interval.in_5_minute,
-            "15m": Interval.in_15_minute,
-            "30m": Interval.in_30_minute,
-            "1h": Interval.in_1_hour,
-            "1d": Interval.in_daily
-        }
-        tv_interval = interval_map.get(interval, Interval.in_1_hour)
-        
         # 60 days * ~25 bars/day for 15m = 1500 bars. We'll pull 2000 to be safe.
         n_bars = 2000 if interval in ["15m", "5m", "1m"] else 500
-        
-        df_tv = tv.get_hist(symbol=tv_ticker, exchange="NSE", interval=tv_interval, n_bars=n_bars)
-        if df_tv is not None and not df_tv.empty:
-            df_tv = df_tv.reset_index()
-            df_tv.rename(columns={'datetime': 'Datetime', 'open': 'Open', 'high': 'High', 'low': 'Low', 'close': 'Close', 'volume': 'Volume'}, inplace=True)
-            df_tv['Datetime'] = pd.to_datetime(df_tv['Datetime'], utc=True)
-            df_tv.set_index('Datetime', inplace=True)
-            cols = ['Open', 'High', 'Low', 'Close', 'Volume']
-            df_tv = df_tv[cols]
+        df_tv = _fetch_tv_series(tv_ticker, "NSE", interval, n_bars)
+        if not df_tv.empty:
             return _add_market_context(df_tv, period, interval)
         else:
             logger.warning(f"TradingView returned empty for {tv_ticker}, falling back to yfinance.")
@@ -147,16 +134,31 @@ def _add_market_context(df_new: pd.DataFrame, period: str, interval: str) -> pd.
             vix = _MARKET_CONTEXT_CACHE[cache_key]['vix']
             spy = _MARKET_CONTEXT_CACHE[cache_key]['spy']
         else:
+            prev_cached = _MARKET_CONTEXT_CACHE.get(cache_key, {})
+            # 1. Try TradingView first for NIFTY and INDIAVIX
             try:
-                vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
-                spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
-                if not vix.empty and not spy.empty:
-                    _MARKET_CONTEXT_CACHE[cache_key] = {'vix': vix, 'spy': spy, 'time': now}
-            except Exception as yf_err:
-                logger.warning(f"Yahoo Finance rate limit or network error for market context ({yf_err}). Falling back to cached data.")
-                if cache_key in _MARKET_CONTEXT_CACHE:
-                    vix = _MARKET_CONTEXT_CACHE[cache_key]['vix']
-                    spy = _MARKET_CONTEXT_CACHE[cache_key]['spy']
+                spy = _fetch_tv_series("NIFTY", "NSE", interval, 500)
+                vix = _fetch_tv_series("INDIAVIX", "NSE", interval, 500)
+            except Exception as tv_err:
+                logger.warning(f"TradingView market context error ({tv_err}).")
+
+            # 2. Fallback to yfinance only for any series still empty
+            if vix.empty or spy.empty:
+                try:
+                    if vix.empty:
+                        vix = yf.Ticker(vix_ticker).history(period=period, interval=interval)
+                    if spy.empty:
+                        spy = yf.Ticker(index_ticker).history(period=period, interval=interval)
+                except Exception as yf_err:
+                    logger.warning(f"Yahoo Finance fallback error for market context ({yf_err}). Using cached data.")
+
+            if vix.empty and 'vix' in prev_cached:
+                vix = prev_cached['vix']
+            if spy.empty and 'spy' in prev_cached:
+                spy = prev_cached['spy']
+
+            # Always record cache timestamp so failures don't retry 39 times in the same scan loop
+            _MARKET_CONTEXT_CACHE[cache_key] = {'vix': vix, 'spy': spy, 'time': now}
         
         # Force consistent datetime precision to seconds
         df_new.index = pd.to_datetime(df_new.index, utc=True).astype('datetime64[s, UTC]')

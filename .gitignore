@@ -3,12 +3,15 @@ __pycache__/
 *.py[cod]
 *.pyo
 venv/
+.venv/
 *.egg-info/
 dist/
 build/
+.DS_Store
 
-# Environment variables (NEVER commit API keys!)
+# Environment variables & personal files (NEVER commit API keys!)
 .env
+*.tex
 
 # Model artifacts (large files)
 models/
@@ -16,6 +19,21 @@ models/
 *.pt
 *.png
 
-# Data cache
+# Data cache, logs & local databases
 data/
+logs/
+postgres_data/
+scratch/
+src/data_cache/
 *.csv
+*.log
+*.db
+*.txt
+
+# Local ad-hoc debug & verification scripts
+test_*.py
+verify_*.py
+fix_*.py
+simulate_*.py
+old_trader.py
+calendar.json
