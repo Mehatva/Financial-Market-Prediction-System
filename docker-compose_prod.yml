@@ -12,12 +12,12 @@ services:
         max-file: "3"
     environment:
       - POSTGRES_USER=ayman
-      - POSTGRES_PASSWORD=${DB_PASSWORD:-trading_pass}
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
       - POSTGRES_DB=trading_bot
     volumes:
       - pgdata_prod:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     dns:
       - 8.8.8.8
       - 1.1.1.1
@@ -42,7 +42,7 @@ services:
       - DB_PORT=5432
       - DB_NAME=trading_bot
       - DB_USER=ayman
-      - DB_PASSWORD=${DB_PASSWORD:-trading_pass}
+      - DB_PASSWORD=${DB_PASSWORD}
       # Pass through Angel One Credentials
       - ANGEL_API_KEY=${ANGEL_API_KEY}
       - ANGEL_SECRET_KEY=${ANGEL_SECRET_KEY}

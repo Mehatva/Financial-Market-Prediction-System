@@ -126,7 +126,7 @@ except Exception as e:
 section("6. Database Connectivity (PostgreSQL)")
 try:
     import asyncpg, asyncio
-    db_url = os.getenv("DATABASE_URL", f"postgresql://{os.getenv('DB_USER','ayman')}:{os.getenv('DB_PASSWORD','trading_pass')}@{os.getenv('DB_HOST','localhost')}:{os.getenv('DB_PORT','5432')}/{os.getenv('DB_NAME','trading_bot')}")
+    db_url = os.getenv("DATABASE_URL", f"postgresql://{os.getenv('DB_USER','ayman')}:{os.getenv('DB_PASSWORD','')}@{os.getenv('DB_HOST','localhost')}:{os.getenv('DB_PORT','5432')}/{os.getenv('DB_NAME','trading_bot')}")
 
     async def check_db():
         conn = await asyncpg.connect(db_url, timeout=5)

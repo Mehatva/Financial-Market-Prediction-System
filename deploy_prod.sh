@@ -1,10 +1,14 @@
 #!/bin/bash
 
 # Trading Bot — AWS Deployment Script
-# Targets: ubuntu@13.233.216.231
+# Targets: Set EC2_REMOTE and EC2_PEM_PATH in your .env or shell
 
-PEM_PATH="/Users/mehatva/Downloads/bot-key.pem"
-REMOTE="ubuntu@13.233.216.231"
+if [ -f .env ]; then
+    set -a; source .env; set +a
+fi
+
+PEM_PATH="${EC2_PEM_PATH:-$HOME/.ssh/bot-key.pem}"
+REMOTE="${EC2_REMOTE:-ubuntu@your-ec2-ip}"
 TARGET_DIR="~/Financial-Market-Prediction-System"
 IMAGE_NAME="financial-market-prediction-system-bot:latest"
 TAR_FILE="bot-image.tar.gz"

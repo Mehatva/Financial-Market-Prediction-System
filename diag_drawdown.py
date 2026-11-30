@@ -14,7 +14,7 @@ async def main():
     port = os.getenv("DB_PORT", "5432")
     database = os.getenv("DB_NAME", "trading_bot")
     user = os.getenv("DB_USER", "ayman")
-    password = os.getenv("DB_PASSWORD", "trading_pass")
+    password = os.getenv("DB_PASSWORD", "")
     
     try:
         conn = await asyncpg.connect(user=user, password=password, database=database, host="localhost", port=int(port))

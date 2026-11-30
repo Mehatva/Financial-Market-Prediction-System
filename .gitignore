@@ -13,11 +13,13 @@ build/
 .env
 *.tex
 
-# Model artifacts (large files)
+# Model artifacts & media (large files)
 models/
 *.pkl
 *.pt
 *.png
+*.mp4
+*.mov
 
 # Data cache, logs & local databases
 data/
@@ -37,3 +39,4 @@ fix_*.py
 simulate_*.py
 old_trader.py
 calendar.json
+paper_state_*.json
